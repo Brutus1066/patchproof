@@ -78,6 +78,12 @@ fn serve(handler: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) 
                     "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
+                // Close gently: on Windows, dropping a socket at once can cut off the
+                // end of a large reply.
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let _ = std::io::copy(&mut reader, &mut std::io::sink());
             });
         }
     });
