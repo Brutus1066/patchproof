@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - name: The menu opens in a real terminal
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked
+          printf 'q\n' | script -qec ./target/debug/patchproof /dev/null | tee menu.txt
+          grep -q 'Quit' menu.txt
+      - name: Read this Windows computer
+        if: runner.os == 'Windows'
+        run: cargo run --locked -- facts

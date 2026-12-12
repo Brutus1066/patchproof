@@ -13,7 +13,6 @@ const GREEN: Style = AnsiColor::BrightGreen.on_default().bold();
 const RED: Style = AnsiColor::BrightRed.on_default().bold();
 const YELLOW: Style = AnsiColor::BrightYellow.on_default().bold();
 const CYAN: Style = AnsiColor::BrightCyan.on_default();
-const MAGENTA: Style = AnsiColor::BrightMagenta.on_default().bold();
 
 /// How many missing CVEs to show per month unless `--all` is given.
 pub const SHOWN_PER_MONTH: usize = 8;
@@ -30,12 +29,62 @@ fn label(name: &str) {
     print!("  {DIM}{name:<10}{DIM:#} ");
 }
 
+const LOGO: [&str; 5] = [
+    r" ____       _       _     ____                   __ ",
+    r"|  _ \ __ _| |_ ___| |__ |  _ \ _ __ ___   ___  / _|",
+    r"| |_) / _` | __/ __| '_ \| |_) | '__/ _ \ / _ \| |_ ",
+    r"|  __/ (_| | || (__| | | |  __/| | | (_) | (_) |  _|",
+    r"|_|   \__,_|\__\___|_| |_|_|   |_|  \___/ \___/|_|  ",
+];
+const GRADIENT: [AnsiColor; 5] = [
+    AnsiColor::BrightCyan,
+    AnsiColor::Cyan,
+    AnsiColor::BrightBlue,
+    AnsiColor::Magenta,
+    AnsiColor::BrightMagenta,
+];
+
 pub fn banner(subtitle: &str) {
     println!();
+    for (line, colour) in LOGO.iter().zip(GRADIENT) {
+        let style = colour.on_default().bold();
+        println!("  {style}{}{style:#}", line.trim_end());
+    }
     println!(
-        "  {MAGENTA}▌PatchProof{MAGENTA:#} {DIM}{}  ·  {subtitle}{DIM:#}",
+        "  {DIM}v{}  |  {subtitle}  |  kindware.dev{DIM:#}",
         env!("CARGO_PKG_VERSION")
     );
+    println!();
+}
+
+/// A bar chart of the missing CVEs by severity, longest bar 30 characters.
+fn severity_bars(a: &Assessment) {
+    const NAMES: [(&str, Style); 4] = [
+        ("Critical", RED),
+        ("Important", YELLOW),
+        ("Moderate", CYAN),
+        ("other", DIM),
+    ];
+    let mut n = [0usize; 4];
+    for x in a.months.iter().flat_map(|m| &m.missing) {
+        let i = match x.severity.as_deref() {
+            Some("Critical") => 0,
+            Some("Important") => 1,
+            Some("Moderate") => 2,
+            _ => 3,
+        };
+        n[i] += 1;
+    }
+    let most = n.iter().copied().max().unwrap_or(0).max(1);
+    for ((name, style), count) in NAMES.into_iter().zip(n) {
+        if count > 0 {
+            let width = (count * 30).div_ceil(most);
+            println!(
+                "     {name:<10} {style}{}{style:#} {count}",
+                "#".repeat(width)
+            );
+        }
+    }
     println!();
 }
 
@@ -128,7 +177,7 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
         f.describe(),
         f.edition
             .as_ref()
-            .map(|e| format!(" · {e}"))
+            .map(|e| format!(", {e}"))
             .unwrap_or_default()
     );
     label("Product");
@@ -149,7 +198,9 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
     let c = &a.counts;
     match a.verdict {
         Verdict::UpToDate => {
-            println!("  {GREEN} ✔ UP TO DATE {GREEN:#}  every fix in the data is on this computer");
+            println!(
+                "  {GREEN}[OK] UP TO DATE{GREEN:#}  every fix in the data is on this computer"
+            );
         }
         Verdict::Behind => {
             let mut extra = Vec::new();
@@ -165,18 +216,21 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
                 format!(" ({})", extra.join(", "))
             };
             println!(
-                "  {RED} ✘ BEHIND {RED:#}  missing the fixes for {}{extra}",
+                "  {RED}[!!] BEHIND{RED:#}  missing the fixes for {}{extra}",
                 plural(c.missing, "CVE")
             );
         }
         Verdict::Unknown => {
-            println!("  {YELLOW} ? UNKNOWN {YELLOW:#}  PatchProof cannot prove the answer");
+            println!("  {YELLOW}[??] UNKNOWN{YELLOW:#}  PatchProof cannot prove the answer");
         }
     }
     for r in &a.reasons {
         println!("     {YELLOW}why:{YELLOW:#} {r}");
     }
     println!();
+    if c.missing > 0 {
+        severity_bars(a);
+    }
 
     if let Some(l) = &a.latest {
         match a.verdict {
@@ -208,7 +262,7 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
 
     for m in &a.months {
         println!(
-            "  {CYAN}{}{CYAN:#} {DIM}released {} · {} missing{DIM:#}",
+            "  {CYAN}{}{CYAN:#} {DIM}released {}, {} missing{DIM:#}",
             m.month,
             m.released,
             m.missing.len()
@@ -240,7 +294,7 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
         }
         if shown < m.missing.len() {
             println!(
-                "    {DIM}… and {} more (--all shows every one){DIM:#}",
+                "    {DIM}... and {} more (--all shows every one){DIM:#}",
                 m.missing.len() - shown
             );
         }

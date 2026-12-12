@@ -491,6 +491,8 @@ fn bad_arguments_are_refused() {
     assert_eq!(env.run(&server, &["--months", "0"]).0, 2);
     assert_eq!(env.run(&server, &["--months", "37"]).0, 2);
     assert_eq!(env.run(&server, &["--offline", "--refresh"]).0, 2);
+    // an option before a command would be ignored, so it is refused
+    assert_eq!(env.run(&server, &["--offline", "audit"]).0, 2);
 }
 
 #[cfg(windows)]
@@ -506,4 +508,91 @@ fn facts_of_this_computer_can_be_saved_and_checked() {
     std::fs::write(&p, out).unwrap();
     // the saved file is accepted (no rows from the stand-in: unknown)
     assert_eq!(audit_json(&env, &server, &p, &[]).0, 3);
+}
+
+/// Runs the menu with `input` typed into it.
+fn menu(env: &Env, server: &Server, input: &str) -> (i32, String) {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_patchproof"))
+        .args(["menu", "--data-dir"])
+        .arg(env.data())
+        .current_dir(env.dir.path())
+        .env("PATCHPROOF_MSRC_URL", format!("{}/msrc", server.url))
+        .env("PATCHPROOF_KEV_URL", format!("{}/kev", server.url))
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap(),
+        String::from_utf8(out.stdout).unwrap(),
+    )
+}
+
+/// The number the menu shows for an entry (it differs between Windows and Linux).
+fn number(menu_text: &str, entry: &str) -> String {
+    let line = menu_text.lines().find(|l| l.contains(entry)).unwrap();
+    line.split(['[', ']']).nth(1).unwrap().to_string()
+}
+
+#[test]
+fn menu_checks_a_facts_file_and_quits() {
+    let (env, server) = (Env::new(), services(rows(10, 4)));
+    let (code, first) = menu(&env, &server, "q\n");
+    assert_eq!(code, 0);
+    assert!(first.contains("[q] Quit"), "{first}");
+    assert!(first.is_ascii(), "{first}");
+
+    let facts = env.facts(9711);
+    let n = number(&first, "Check a saved facts file");
+    // quoted, as Explorer's "Copy as path" gives it; then a wrong key; then end of input
+    let (code, out) = menu(
+        &env,
+        &server,
+        &format!("{n}\n\"{}\"\nzz\n", facts.display()),
+    );
+    assert_eq!(code, 0);
+    assert!(out.contains("[!!] BEHIND"), "{out}");
+    assert!(out.contains("Critical   #"), "{out}");
+    assert!(out.contains("Type a number from the list"), "{out}");
+}
+
+#[test]
+fn menu_shows_errors_and_carries_on() {
+    let (env, server) = (Env::new(), services(rows(10, 4)));
+    let (_, first) = menu(&env, &server, "");
+    let file = number(&first, "Check a saved facts file");
+    let demo = number(&first, "Demo");
+    let (code, out) = menu(&env, &server, &format!("{file}\nnope.json\n{demo}\nq\n"));
+    assert_eq!(code, 0);
+    assert!(out.contains("could not read nope.json"), "{out}");
+    assert!(out.contains("DEMO: made-up computer"), "{out}");
+    assert!(out.is_ascii(), "{out}");
+}
+
+#[cfg(windows)]
+#[test]
+fn menu_saves_facts_without_overwriting() {
+    let (env, server) = (Env::new(), services(vec![]));
+    let (_, first) = menu(&env, &server, "q\n");
+    let n = number(&first, "Save this computer");
+    let saved = env.dir.path().join("patchproof-facts.json");
+    assert!(
+        menu(&env, &server, &format!("{n}\n"))
+            .1
+            .contains("Saved to")
+    );
+    std::fs::write(&saved, "keep me").unwrap();
+    let out = menu(&env, &server, &format!("{n}\n")).1;
+    assert!(out.contains("could not create"), "{out}");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "keep me");
 }

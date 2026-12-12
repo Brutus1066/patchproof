@@ -7,11 +7,18 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod menu;
+
 /// Is this Windows computer missing security updates? PatchProof compares its exact build
 /// with Microsoft's own fix data, CVE by CVE. Read-only: it never installs or changes
 /// anything.
 #[derive(Parser)]
-#[command(name = "patchproof", version, after_help = EXIT_HELP)]
+#[command(
+    name = "patchproof",
+    version,
+    after_help = EXIT_HELP,
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -24,6 +31,8 @@ Data is kept in %LOCALAPPDATA%\\patchproof (or ~/.cache/patchproof); PATCHPROOF_
 
 #[derive(Subcommand)]
 enum Command {
+    /// The interactive menu (also shown when run in a terminal with no arguments).
+    Menu(UpdateArgs),
     /// Check this computer (the default when no command is given).
     Audit(AuditArgs),
     /// Download Microsoft's newest data for this computer, without checking.
@@ -82,7 +91,17 @@ struct UpdateArgs {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Typed with nothing else in a terminal (or double-clicked): show the menu. Scripts,
+    // pipes and any option run the check directly.
+    let bare = std::env::args_os().len() == 1
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
     let result = match cli.command {
+        None if bare => menu::run(cli.audit),
+        Some(Command::Menu(m)) => menu::run(AuditArgs {
+            data: m.data,
+            ..cli.audit
+        }),
         None => audit(cli.audit),
         Some(Command::Audit(a)) => audit(a),
         Some(Command::Update(u)) => update(u),
