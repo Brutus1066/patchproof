@@ -1,0 +1,298 @@
+//! Prints facts and assessments for people (colours when the terminal supports them;
+//! NO_COLOR and redirected output are respected by anstream) or as JSON.
+
+use crate::assess::{Assessment, Verdict};
+use crate::facts::Facts;
+use anstream::{print, println};
+use anstyle::{AnsiColor, Style};
+use serde::Serialize;
+
+const BOLD: Style = Style::new().bold();
+const DIM: Style = Style::new().dimmed();
+const GREEN: Style = AnsiColor::BrightGreen.on_default().bold();
+const RED: Style = AnsiColor::BrightRed.on_default().bold();
+const YELLOW: Style = AnsiColor::BrightYellow.on_default().bold();
+const CYAN: Style = AnsiColor::BrightCyan.on_default();
+const MAGENTA: Style = AnsiColor::BrightMagenta.on_default().bold();
+
+/// How many missing CVEs to show per month unless `--all` is given.
+pub const SHOWN_PER_MONTH: usize = 8;
+
+fn yes_no(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "could not read",
+    }
+}
+
+fn label(name: &str) {
+    print!("  {DIM}{name:<10}{DIM:#} ");
+}
+
+pub fn banner(subtitle: &str) {
+    println!();
+    println!(
+        "  {MAGENTA}▌PatchProof{MAGENTA:#} {DIM}{}  ·  {subtitle}{DIM:#}",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!();
+}
+
+pub fn facts(f: &Facts) {
+    banner("this computer, read-only");
+    let rows: [(&str, String); 7] = [
+        ("Windows", f.describe()),
+        ("Build", f.build.to_string()),
+        (
+            "Edition",
+            f.edition.clone().unwrap_or_else(|| "could not read".into()),
+        ),
+        (
+            "Registry",
+            f.product_name
+                .clone()
+                .unwrap_or_else(|| "could not read".into()),
+        ),
+        (
+            "Restart",
+            format!("pending: {}", yes_no(f.reboot.pending())),
+        ),
+        (
+            "",
+            format!(
+                "servicing: {}, Windows Update: {}",
+                yes_no(f.reboot.servicing),
+                yes_no(f.reboot.windows_update)
+            ),
+        ),
+        (
+            "",
+            format!(
+                "files waiting to be replaced: {}",
+                yes_no(f.reboot.file_renames)
+            ),
+        ),
+    ];
+    for (k, v) in rows {
+        label(k);
+        println!("{v}");
+    }
+    if f.is_windows_11()
+        && f.product_name
+            .as_deref()
+            .is_some_and(|p| p.starts_with("Windows 10"))
+    {
+        println!();
+        println!(
+            "  {DIM}The registry's product name says Windows 10 on many Windows 11 computers;"
+        );
+        println!(
+            "  the build number ({}) shows it is Windows 11.{DIM:#}",
+            f.build.0[2]
+        );
+    }
+    println!();
+}
+
+fn day(ts: &str) -> &str {
+    ts.get(..10).unwrap_or(ts)
+}
+
+fn age(days: Option<i64>) -> String {
+    match days {
+        Some(0) => "today".into(),
+        Some(1) => "1 day ago".into(),
+        Some(d) => format!("{d} days ago"),
+        None => "at an unknown time".into(),
+    }
+}
+
+fn plural(n: usize, one: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {one}s")
+    }
+}
+
+pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
+    banner(if demo {
+        "DEMO: made-up computer and data"
+    } else {
+        "read-only Windows update check"
+    });
+    label("Computer");
+    println!(
+        "{}{}",
+        f.describe(),
+        f.edition
+            .as_ref()
+            .map(|e| format!(" · {e}"))
+            .unwrap_or_default()
+    );
+    label("Product");
+    println!("{}", a.product.as_deref().unwrap_or("not matched"));
+    label("Data");
+    println!(
+        "Microsoft Security Update Guide, updates since {}, fetched {} ({})",
+        a.data_since,
+        day(&a.data_fetched),
+        age(a.data_age_days)
+    );
+    if let Some(k) = &a.kev {
+        label("");
+        println!("{k}");
+    }
+    println!();
+
+    let c = &a.counts;
+    match a.verdict {
+        Verdict::UpToDate => {
+            println!("  {GREEN} ✔ UP TO DATE {GREEN:#}  every fix in the data is on this computer");
+        }
+        Verdict::Behind => {
+            let mut extra = Vec::new();
+            if c.critical > 0 {
+                extra.push(format!("{} critical", c.critical));
+            }
+            if c.exploited > 0 {
+                extra.push(format!("{} known to be exploited", c.exploited));
+            }
+            let extra = if extra.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", extra.join(", "))
+            };
+            println!(
+                "  {RED} ✘ BEHIND {RED:#}  missing the fixes for {}{extra}",
+                plural(c.missing, "CVE")
+            );
+        }
+        Verdict::Unknown => {
+            println!("  {YELLOW} ? UNKNOWN {YELLOW:#}  PatchProof cannot prove the answer");
+        }
+    }
+    for r in &a.reasons {
+        println!("     {YELLOW}why:{YELLOW:#} {r}");
+    }
+    println!();
+
+    if let Some(l) = &a.latest {
+        match a.verdict {
+            Verdict::Behind => {
+                label("Install");
+                let restart = if l.reboot.as_deref() == Some("Yes") {
+                    " It needs a restart."
+                } else {
+                    ""
+                };
+                println!(
+                    "{BOLD}KB{}{BOLD:#} (build {}, {}) with Windows Update.{restart}",
+                    l.kb, l.build, l.month
+                );
+                label("");
+                println!("{DIM}It is cumulative: it includes every older fix below.{DIM:#}");
+                println!();
+            }
+            _ => {
+                label("Newest");
+                println!(
+                    "KB{} (build {}, {}); this computer has build {}",
+                    l.kb, l.build, l.month, a.build
+                );
+                println!();
+            }
+        }
+    }
+
+    for m in &a.months {
+        println!(
+            "  {CYAN}{}{CYAN:#} {DIM}released {} · {} missing{DIM:#}",
+            m.month,
+            m.released,
+            m.missing.len()
+        );
+        let shown = if all {
+            m.missing.len()
+        } else {
+            m.missing.len().min(SHOWN_PER_MONTH)
+        };
+        for x in &m.missing[..shown] {
+            let sev = x.severity.as_deref().unwrap_or("?");
+            let sev_style = match sev {
+                "Critical" => RED,
+                "Important" => YELLOW,
+                _ => DIM,
+            };
+            let kev = if x.exploited {
+                format!(" {RED}EXPLOITED{RED:#}")
+            } else {
+                String::new()
+            };
+            println!(
+                "    {:<16} {sev_style}{sev:<9}{sev_style:#} {:>4}  {:<24} {DIM}KB{}{DIM:#}{kev}",
+                x.cve,
+                x.score.as_deref().unwrap_or(""),
+                x.impact.as_deref().unwrap_or(""),
+                x.kb
+            );
+        }
+        if shown < m.missing.len() {
+            println!(
+                "    {DIM}… and {} more (--all shows every one){DIM:#}",
+                m.missing.len() - shown
+            );
+        }
+        println!();
+    }
+
+    let mut parts = vec![format!("{} fixed", c.fixed)];
+    if c.missing > 0 {
+        parts.push(format!("{} missing", c.missing));
+    }
+    if c.unchecked > 0 {
+        parts.push(format!("{} could not be checked", c.unchecked));
+    }
+    if c.nothing_to_install > 0 {
+        parts.push(format!("{} with nothing to install", c.nothing_to_install));
+    }
+    println!(
+        "  {DIM}Checked {}: {}.{DIM:#}",
+        plural(c.cves, "CVE"),
+        parts.join(", ")
+    );
+    if !a.unchecked.is_empty() {
+        let list: Vec<&str> = a.unchecked.iter().take(10).map(String::as_str).collect();
+        let more = if a.unchecked.len() > 10 {
+            format!(" and {} more", a.unchecked.len() - 10)
+        } else {
+            String::new()
+        };
+        println!("  {DIM}Not checkable: {}{more}{DIM:#}", list.join(", "));
+    }
+    for n in &a.notes {
+        println!("  {YELLOW}note:{YELLOW:#} {n}");
+    }
+    println!();
+}
+
+#[derive(Serialize)]
+pub struct Json<'a> {
+    pub tool: &'static str,
+    pub version: &'static str,
+    pub demo: bool,
+    pub facts: &'a Facts,
+    pub assessment: &'a Assessment,
+}
+
+pub fn json(f: &Facts, a: &Assessment, demo: bool) -> String {
+    serde_json::to_string_pretty(&Json {
+        tool: "patchproof",
+        version: env!("CARGO_PKG_VERSION"),
+        demo,
+        facts: f,
+        assessment: a,
+    })
+    .expect("assessment serializes")
+}
