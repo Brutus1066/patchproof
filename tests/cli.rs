@@ -136,11 +136,26 @@ fn kev() -> (u16, String) {
     )
 }
 
-/// A Microsoft and CISA stand-in that serves `all`.
+/// Real lifecycle entries for build 26100, in endoflife.date's shape.
+fn eol() -> (u16, String) {
+    let rel = |name: &str, label: &str, eol: &str, build: &str| json!({"name": name, "label": label, "eolFrom": eol, "eoesFrom": null, "latest": {"name": build}});
+    (
+        200,
+        json!({"result": {"releases": [
+            rel("11-25h2-w", "11 25H2 (W)", "2027-10-12", "10.0.26200"),
+            rel("11-24h2-e", "11 24H2 (E)", "2027-10-12", "10.0.26100"),
+            rel("11-24h2-w", "11 24H2 (W)", "2026-10-13", "10.0.26100"),
+        ]}})
+        .to_string(),
+    )
+}
+
+/// A Microsoft, CISA and lifecycle stand-in that serves `all`.
 fn services(all: Vec<Value>) -> Server {
     serve(move |path, query| match path {
         "/msrc" => page(&all, query),
         "/kev" => kev(),
+        "/eol/windows/" => eol(),
         _ => (404, "{}".into()),
     })
 }
@@ -173,7 +188,14 @@ impl Env {
         let out = cmd
             .env("PATCHPROOF_MSRC_URL", format!("{}/msrc", server.url))
             .env("PATCHPROOF_KEV_URL", format!("{}/kev", server.url))
+            .env("PATCHPROOF_EOL_URL", format!("{}/eol", server.url))
             .env("NO_COLOR", "1")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
             .output()
             .unwrap();
         (
@@ -185,7 +207,7 @@ impl Env {
 }
 
 fn facts_json(ubr: u32) -> String {
-    json!({"schema": 1, "product_name": "Windows 10 Pro", "edition": "Professional", "display_version": "24H2",
+    json!({"schema": 1, "product_name": "Windows 10 Enterprise", "edition": "Enterprise", "display_version": "24H2",
            "kind": "client", "arch": "x64", "build": format!("10.0.26100.{ubr}"),
            "reboot": {"servicing": false, "windows_update": false, "file_renames": false},
            "collected_at": "2026-12-12T00:00:00Z"})
@@ -213,6 +235,12 @@ fn up_to_date_report_and_exit_0() {
     );
     assert!(out.contains("Checked 10 CVEs: 10 fixed."), "{out}");
     assert!(out.contains("CISA KEV 2026.12.11"), "{out}");
+    assert!(
+        out.contains(
+            "Support    Windows 11 24H2 Enterprise and Education: security updates until 2027-10-12"
+        ),
+        "{out}"
+    );
     assert!(err.contains("10 rows"), "{err}");
     assert!(!out.contains('\u{1b}'), "colours with NO_COLOR: {out:?}");
 }
@@ -519,7 +547,14 @@ fn menu(env: &Env, server: &Server, input: &str) -> (i32, String) {
         .current_dir(env.dir.path())
         .env("PATCHPROOF_MSRC_URL", format!("{}/msrc", server.url))
         .env("PATCHPROOF_KEV_URL", format!("{}/kev", server.url))
+        .env("PATCHPROOF_EOL_URL", format!("{}/eol", server.url))
         .env("NO_COLOR", "1")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -595,4 +630,171 @@ fn menu_saves_facts_without_overwriting() {
     let out = menu(&env, &server, &format!("{n}\n")).1;
     assert!(out.contains("could not create"), "{out}");
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), "keep me");
+}
+
+#[test]
+fn an_edition_out_of_support_cannot_be_up_to_date() {
+    let (env, server) = (Env::new(), services(rows(10, 4)));
+    let p = env.dir.path().join("pro.json");
+    std::fs::write(
+        &p,
+        facts_json(9974).replace("\"Enterprise\"", "\"Professional\""),
+    )
+    .unwrap();
+    let (code, v) = audit_json(&env, &server, &p, &[]);
+    assert_eq!(code, 3);
+    let a = &v["assessment"];
+    assert_eq!(a["support"]["state"], "ended");
+    assert_eq!(a["support"]["ended"], "2026-10-13");
+    assert!(
+        a["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("reached the end of support on 2026-10-13")
+    );
+    let (_, out, _) = env.run(&server, &["--facts", p.to_str().unwrap(), "--offline"]);
+    assert!(out.contains("OUT OF SUPPORT since 2026-10-13"), "{out}");
+}
+
+#[test]
+fn lifecycle_failure_is_a_note() {
+    let env = Env::new();
+    let all = rows(10, 4);
+    let server = serve(move |path, query| match path {
+        "/msrc" => page(&all, query),
+        "/kev" => kev(),
+        _ => (500, "down".into()),
+    });
+    let (code, out, err) = env.run(&server, &["--facts", env.facts(9974).to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(
+        err.contains("support end dates could not be loaded"),
+        "{err}"
+    );
+    assert!(out.contains("Support    unknown"), "{out}");
+}
+
+fn important_only() -> Vec<Value> {
+    rows(10, 4)
+        .into_iter()
+        .map(|mut r| {
+            r["severity"] = json!("Important");
+            r
+        })
+        .collect()
+}
+
+#[test]
+fn fail_on_picks_what_counts() {
+    let (env, server) = (Env::new(), services(rows(10, 4)));
+    let behind = env.facts(9711);
+    let f = behind.to_str().unwrap();
+    // 4 missing: CVE-2026-0 critical, CVE-2026-1 exploited
+    assert_eq!(env.run(&server, &["--facts", f, "--json"]).0, 2);
+    assert_eq!(
+        env.run(&server, &["--facts", f, "--json", "--fail-on", "critical"])
+            .0,
+        2
+    );
+    assert_eq!(
+        env.run(&server, &["--facts", f, "--json", "--fail-on", "exploited"])
+            .0,
+        2
+    );
+
+    // no critical ones, but one exploited: exploited counts for "critical" too
+    let (env2, quiet) = (Env::new(), services(important_only()));
+    let f2 = env2.facts(9711);
+    assert_eq!(
+        env2.run(
+            &quiet,
+            &[
+                "--facts",
+                f2.to_str().unwrap(),
+                "--json",
+                "--fail-on",
+                "critical"
+            ]
+        )
+        .0,
+        2
+    );
+
+    // neither critical nor exploited: only "any" fails
+    let all = important_only();
+    let none = serve(move |path, query| match path {
+        "/msrc" => page(&all, query),
+        "/eol/windows/" => eol(),
+        _ => (200, json!({"vulnerabilities": []}).to_string()),
+    });
+    let env3 = Env::new();
+    let f3 = env3.facts(9711);
+    let f3 = f3.to_str().unwrap();
+    assert_eq!(env3.run(&none, &["--facts", f3, "--json"]).0, 2);
+    assert_eq!(
+        env3.run(&none, &["--facts", f3, "--json", "--fail-on", "critical"])
+            .0,
+        0
+    );
+    assert_eq!(
+        env3.run(&none, &["--facts", f3, "--json", "--fail-on", "exploited"])
+            .0,
+        0
+    );
+    assert_eq!(
+        env3.run(&none, &["--facts", f3, "--fail-on", "nope"]).0,
+        2,
+        "a bad value is a usage error"
+    );
+}
+
+#[test]
+fn reports_are_written() {
+    let (env, server) = (Env::new(), services(rows(10, 4)));
+    let f = env.facts(9711);
+    let md = env.dir.path().join("r.md");
+    let (code, out, _) = env.run(
+        &server,
+        &[
+            "--facts",
+            f.to_str().unwrap(),
+            "--report",
+            md.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 2);
+    assert!(out.contains("Report saved to"), "{out}");
+    let text = std::fs::read_to_string(&md).unwrap();
+    assert!(text.starts_with("# PatchProof report: Behind"), "{text}");
+    assert!(text.contains("**Install KB5132061**"), "{text}");
+    assert!(
+        text.contains("| CVE-2026-1 | Important | 8.8 | Remote Code Execution | KB5132061 (10.0.26100.9974) | yes |"),
+        "{text}"
+    );
+    let js = env.dir.path().join("r.json");
+    assert_eq!(
+        env.run(
+            &server,
+            &[
+                "--facts",
+                f.to_str().unwrap(),
+                "--offline",
+                "--report",
+                js.to_str().unwrap()
+            ]
+        )
+        .0,
+        2
+    );
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
+    assert_eq!(v["assessment"]["counts"]["missing"], 4);
+    let (code, _, err) = env.run(
+        &server,
+        &["--facts", f.to_str().unwrap(), "--report", "r.txt"],
+    );
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("--report needs a file ending in .md or .json"),
+        "{err}"
+    );
 }

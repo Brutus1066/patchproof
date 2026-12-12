@@ -1,6 +1,6 @@
 # PatchProof
 
-Is this Windows PC missing security updates? PatchProof reads the PC's exact build, gets Microsoft's own fix data for that Windows version, and checks it **CVE by CVE**. The answer is **up to date**, **behind** (with what is missing and the update to install) or **unknown** (with the reason). It never guesses, and it never installs or changes anything in Windows.
+Is this Windows PC missing security updates, and does Microsoft still make them for it? PatchProof reads the PC's exact build and edition, gets Microsoft's own fix data for that Windows version, and checks it **CVE by CVE**. The answer is **up to date**, **behind** (with what is missing and the update to install) or **unknown** (with the reason). It also says when the Windows version stops getting updates. It never guesses, and it never installs or changes anything in Windows.
 
 ![PatchProof showing a made-up PC that is behind by two months](docs/screenshot.png)
 
@@ -24,7 +24,7 @@ Or `cargo install patchproof --locked`, or download a binary from the releases p
 
 ## Usage
 
-Run `patchproof` with nothing after it to get the menu. Or use the commands directly:
+After installing, `patchproof` works from any PowerShell, Command Prompt or terminal window. Run it with nothing after it to get the menu. Or use the commands directly:
 
 ```
 patchproof audit              # check this PC
@@ -41,9 +41,13 @@ patchproof demo               # example report, offline
 | `--refresh` | download again even if today's data is saved |
 | `--months N` | how far back to fetch (default 12, up to 36) |
 | `--facts FILE` | check a PC described in a file, not this one |
+| `--report FILE` | also save the report: `.md` (Markdown, every missing CVE) or `.json` |
+| `--fail-on LEVEL` | exit with `2` only for missing fixes at this level: `any` (default), `critical` (critical or exploited) or `exploited` |
 | `--data-dir DIR` | where data is kept (also `PATCHPROOF_DATA`) |
 
-Exit codes: `0` up to date, `2` behind, `3` unknown, `1` error.
+Exit codes: `0` up to date, `2` behind, `3` unknown, `1` error. With `--fail-on`, a PC that is behind only on lower-level fixes exits with `0`, and the report still lists them.
+
+For a scheduled check across PCs: `patchproof audit --fail-on exploited --report C:\reports\%COMPUTERNAME%.md`.
 
 ### Check a PC from somewhere else
 
@@ -67,7 +71,8 @@ The file holds the Windows edition, build, architecture, restart state and time.
 2. **Get Microsoft's rows** for exactly that product: version, architecture, and client, server or Server Core. A year of one product is about 1 MB.
 3. **Compare.** A CVE is fixed when the build is at or above a build Microsoft lists as fixing it. Cumulative updates contain all earlier fixes.
 4. **Hotpatch.** Hotpatch builds are numbered below the same month's normal update, so a hotpatch fix counts only on exactly that build, or on a later normal update.
-5. **Say unknown when unsure.** No matching product, more than one, a CVE with no usable build number, or data older than 35 days that shows nothing missing: the answer is unknown.
+5. **Check support.** Microsoft gives each Windows version an end date, and Windows 11 has separate dates for Home and Pro and for Enterprise and Education. A PC whose version is out of support gets no new fixes, and Microsoft stops listing new vulnerabilities for it, so "nothing missing" proves nothing: the answer is unknown, with the date. Windows 10 22H2 is shown as getting updates only with Extended Security Updates (ESU); PatchProof cannot see whether a PC is enrolled.
+6. **Say unknown when unsure.** No matching product, more than one, a CVE with no usable build number, or data older than 35 days that shows nothing missing: the answer is unknown.
 
 ## What it does not check
 
@@ -81,7 +86,7 @@ If you need older Windows versions, [WES-NG](https://github.com/bitsadmin/wesng)
 
 ## Data and privacy
 
-PatchProof contacts two sites: `api.msrc.microsoft.com` (Microsoft) and `www.cisa.gov`. The request to Microsoft names the Windows version, architecture and kind, nothing else about the PC. There is no telemetry. Data is saved in `%LOCALAPPDATA%\patchproof` or `~/.cache/patchproof`.
+PatchProof contacts three sites: `api.msrc.microsoft.com` (Microsoft's fix data), `www.cisa.gov` (the list of exploited vulnerabilities) and `endoflife.date` (Microsoft's support dates, as published on learn.microsoft.com/lifecycle). The request to Microsoft names the Windows version, architecture and kind, nothing else about the PC. There is no telemetry. A proxy set in `HTTPS_PROXY` is used. Data is saved in `%LOCALAPPDATA%\patchproof` or `~/.cache/patchproof`.
 
 ## Build from source
 

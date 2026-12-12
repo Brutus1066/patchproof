@@ -9,6 +9,7 @@ pub mod assess;
 pub mod data;
 pub mod demo;
 pub mod facts;
+pub mod lifecycle;
 pub mod report;
 pub mod version;
 #[cfg(windows)]

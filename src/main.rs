@@ -1,4 +1,4 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use patchproof::assess::{Verdict, assess};
 use patchproof::data::{self, Data, Fetcher};
 use patchproof::facts::{self, Facts};
@@ -81,6 +81,20 @@ struct AuditArgs {
     /// Download fresh data even if the saved data is from today.
     #[arg(long)]
     refresh: bool,
+    /// Exit with 2 only for missing fixes at this level: any, critical (critical or
+    /// exploited) or exploited.
+    #[arg(long, value_enum, default_value_t = FailOn::Any)]
+    fail_on: FailOn,
+    /// Also write the report to a file: .md (Markdown) or .json.
+    #[arg(long, value_name = "FILE")]
+    report: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FailOn {
+    Any,
+    Critical,
+    Exploited,
 }
 
 #[derive(Args, Clone)]
@@ -188,6 +202,15 @@ fn download(f: &Facts, args: &DataArgs, path: &Path) -> Result<Data, String> {
             );
         }
     }
+    match fetcher.lifecycle(f) {
+        Ok(l) => data.lifecycle = Some(l),
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "note: Microsoft's support end dates could not be loaded ({e})"
+            );
+        }
+    }
     data.save(path)?;
     Ok(data)
 }
@@ -210,7 +233,47 @@ fn update(u: UpdateArgs) -> Result<i32, String> {
     Ok(0)
 }
 
+/// Writes the report file named by `--report`.
+fn write_report(path: &Path, f: &Facts, a: &patchproof::assess::Assessment) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let text = match ext.as_deref() {
+        Some("md") => report::markdown(f, a),
+        Some("json") => report::json(f, a, false),
+        _ => unreachable!("checked before the audit"),
+    };
+    std::fs::write(path, text).map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+fn check_report_name(path: Option<&Path>) -> Result<(), String> {
+    let Some(p) = path else { return Ok(()) };
+    match p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("md" | "json") => Ok(()),
+        _ => Err(format!(
+            "--report needs a file ending in .md or .json, not {}",
+            p.display()
+        )),
+    }
+}
+
+fn exit_code(a: &patchproof::assess::Assessment, fail_on: FailOn) -> i32 {
+    let c = &a.counts;
+    match (a.verdict, fail_on) {
+        (Verdict::Behind, FailOn::Critical) if c.critical == 0 && c.exploited == 0 => 0,
+        (Verdict::Behind, FailOn::Exploited) if c.exploited == 0 => 0,
+        (v, _) => v.exit_code(),
+    }
+}
+
 fn audit(a: AuditArgs) -> Result<i32, String> {
+    check_report_name(a.report.as_deref())?;
     let f = read_facts_file(a.data.facts.as_deref())?;
     let dir = data_dir(&a.data)?;
     let path = data::cache_path(&dir, &f);
@@ -257,7 +320,14 @@ fn audit(a: AuditArgs) -> Result<i32, String> {
     } else {
         report::assessment(&f, &result, a.all, false);
     }
-    Ok(result.verdict.exit_code())
+    if let Some(p) = &a.report {
+        write_report(p, &f, &result)?;
+        if !a.json {
+            println!("  Report saved to {}", p.display());
+            println!();
+        }
+    }
+    Ok(exit_code(&result, a.fail_on))
 }
 
 fn show_facts(json: bool) -> Result<i32, String> {

@@ -4,13 +4,14 @@
 
 use crate::data::{DATA_SCHEMA, Data, Fix, Kev, Row};
 use crate::facts::{Arch, Facts, Kind, Reboot};
+use crate::lifecycle::{Lifecycle, Release};
 use crate::version::Build;
 
 pub fn facts(now: jiff::Timestamp) -> Facts {
     Facts {
         schema: 1,
-        product_name: Some("Windows 10 Pro".into()),
-        edition: Some("Professional".into()),
+        product_name: Some("Windows 10 Enterprise".into()),
+        edition: Some("Enterprise".into()),
         display_version: Some("24H2".into()),
         kind: Kind::Client,
         arch: Arch::X64,
@@ -81,6 +82,15 @@ pub fn data(now: jiff::Timestamp) -> Data {
             version: "demo".into(),
             released: now.to_string(),
             cves: vec!["DEMO-0004".into()],
+        }),
+        lifecycle: Some(Lifecycle {
+            source: "demo".into(),
+            releases: vec![Release {
+                name: "11-24h2-e".into(),
+                label: "11 24H2 (E)".into(),
+                eol: Some("2027-10-12".into()),
+                esu: None,
+            }],
         }),
     }
 }

@@ -14,6 +14,7 @@
 
 use crate::data::{Data, Fix, Row};
 use crate::facts::Facts;
+use crate::lifecycle::{self, Support};
 use crate::version::Build;
 use serde::Serialize;
 
@@ -101,6 +102,8 @@ pub struct Assessment {
     pub data_age_days: Option<i64>,
     pub kev: Option<String>,
     pub reboot_pending: Option<bool>,
+    /// Whether Microsoft still makes security updates for this version and edition.
+    pub support: Support,
 }
 
 /// Data older than this cannot prove a computer is up to date: a new month may be out.
@@ -176,6 +179,7 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
     let mut reasons = Vec::new();
     let mut notes = Vec::new();
     let age = data.age_days(now);
+    let today = crate::data::utc_date(now);
     let kev: std::collections::HashSet<&str> = data
         .kev
         .iter()
@@ -204,6 +208,7 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
             )
         }),
         reboot_pending: facts.reboot.pending(),
+        support: lifecycle::support(data.lifecycle.as_ref(), facts, &today.to_string()),
     };
 
     if data.base != build.base() || data.arch != facts.arch.msrc() || data.kind != facts.kind {
@@ -339,6 +344,40 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
     } else {
         a.verdict = Verdict::UpToDate;
     }
+    match &a.support {
+        Support::Ended { release, ended } if a.verdict == Verdict::UpToDate => {
+            a.verdict = Verdict::Unknown;
+            reasons.push(format!(
+                "{release} reached the end of support on {ended}: Microsoft no longer fixes or lists new \
+                 vulnerabilities for it, so finding nothing missing proves nothing. Upgrade to a supported version"
+            ));
+        }
+        Support::Ended { release, ended } => notes.push(format!(
+            "{release} reached the end of support on {ended}: even with every update, new vulnerabilities \
+             stay unfixed. Upgrade to a supported version"
+        )),
+        Support::EsuOnly { release, ended, esu_until } => notes.push(format!(
+            "free security updates for {release} ended on {ended}. Until {esu_until} Microsoft makes them only \
+             for PCs enrolled in Extended Security Updates (ESU); PatchProof cannot see enrolment, and without \
+             it Windows Update does not offer them"
+        )),
+        Support::Supported { release, until: Some(end) } => {
+            let left = end
+                .parse::<jiff::civil::Date>()
+                .ok()
+                .and_then(|e| today.until(e).ok())
+                .map(|s| s.get_days());
+            if let Some(days) = left.filter(|d| *d <= 90) {
+                notes.push(format!(
+                    "support for {release} ends on {end}, in {days} days: plan the upgrade"
+                ));
+            }
+        }
+        Support::Supported { until: None, .. } => {}
+        Support::Unknown { reason } => notes.push(format!(
+            "whether Microsoft still supports this Windows version is unknown: {reason}"
+        )),
+    }
     if a.verdict == Verdict::Behind && a.counts.unchecked > 0 {
         notes.push(format!(
             "{} more CVE(s) could not be checked (no build number listed)",
@@ -385,12 +424,13 @@ mod tests {
     use super::*;
     use crate::data::{DATA_SCHEMA, Kev};
     use crate::facts::{Arch, Kind, Reboot};
+    use crate::lifecycle::{Lifecycle, Release};
 
     fn facts(ubr: u32) -> Facts {
         Facts {
             schema: 1,
             product_name: Some("Windows 10 Pro".into()),
-            edition: Some("Professional".into()),
+            edition: Some("Enterprise".into()),
             display_version: Some("24H2".into()),
             kind: Kind::Client,
             arch: Arch::X64,
@@ -464,6 +504,23 @@ mod tests {
                 version: "2026.12.11".into(),
                 released: "2026-12-11T20:18:40Z".into(),
                 cves: vec!["CVE-3".into()],
+            }),
+            lifecycle: Some(Lifecycle {
+                source: "test".into(),
+                releases: vec![
+                    Release {
+                        name: "11-24h2-e".into(),
+                        label: "11 24H2 (E)".into(),
+                        eol: Some("2027-10-12".into()),
+                        esu: None,
+                    },
+                    Release {
+                        name: "11-24h2-w".into(),
+                        label: "11 24H2 (W)".into(),
+                        eol: Some("2026-10-13".into()),
+                        esu: None,
+                    },
+                ],
             }),
         }
     }
@@ -669,6 +726,50 @@ mod tests {
         let mut f = facts(9974);
         f.arch = Arch::Arm64;
         assert!(assess(&f, &data(), now()).reasons[0].contains("not this computer"));
+    }
+
+    #[test]
+    fn end_of_support_changes_what_up_to_date_means() {
+        let mut pro = facts(9974);
+        pro.edition = Some("Professional".into());
+        // Home and Pro 24H2 ended on 2026-10-13
+        let a = assess(&pro, &data(), now());
+        assert_eq!(a.verdict, Verdict::Unknown);
+        assert!(
+            a.reasons[0]
+                .contains("Windows 11 24H2 Home and Pro reached the end of support on 2026-10-13")
+        );
+        // behind stays behind, with a note
+        pro.build = Build([10, 0, 26100, 9711]);
+        let a = assess(&pro, &data(), now());
+        assert_eq!(a.verdict, Verdict::Behind);
+        assert!(a.notes.iter().any(|n| n.contains("end of support")));
+        // Enterprise is supported until 2027-10-12: more than 90 days, no note
+        let a = assess(&facts(9974), &data(), now());
+        assert!(matches!(a.support, Support::Supported { .. }));
+        assert!(a.notes.is_empty(), "{:?}", a.notes);
+        // close to the end, a note
+        let soon: jiff::Timestamp = "2027-08-01T00:00:00Z".parse().unwrap();
+        let mut d = data();
+        d.fetched_at = "2027-07-31T00:00:00Z".into();
+        let a = assess(&facts(9974), &d, soon);
+        assert!(
+            a.notes
+                .iter()
+                .any(|n| n.contains("ends on 2027-10-12, in 72 days")),
+            "{:?}",
+            a.notes
+        );
+        // no lifecycle data: noted, verdict unchanged
+        let mut d = data();
+        d.lifecycle = None;
+        let a = assess(&facts(9974), &d, now());
+        assert_eq!(a.verdict, Verdict::UpToDate);
+        assert!(
+            a.notes
+                .iter()
+                .any(|n| n.contains("still supports this Windows version is unknown"))
+        );
     }
 
     #[test]

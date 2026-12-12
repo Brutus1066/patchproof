@@ -3,6 +3,7 @@
 
 use crate::assess::{Assessment, Verdict};
 use crate::facts::Facts;
+use crate::lifecycle::Support;
 use anstream::{print, println};
 use anstyle::{AnsiColor, Style};
 use serde::Serialize;
@@ -193,6 +194,8 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
         label("");
         println!("{k}");
     }
+    label("Support");
+    println!("{}", support_line(&a.support, true));
     println!();
 
     let c = &a.counts;
@@ -329,6 +332,129 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
         println!("  {YELLOW}note:{YELLOW:#} {n}");
     }
     println!();
+}
+
+/// One line about Microsoft's support for this Windows version.
+fn support_line(s: &Support, colour: bool) -> String {
+    let (style, text) = match s {
+        Support::Supported {
+            release,
+            until: Some(d),
+        } => (GREEN, format!("{release}: security updates until {d}")),
+        Support::Supported {
+            release,
+            until: None,
+        } => (
+            GREEN,
+            format!("{release}: supported, no end date announced"),
+        ),
+        Support::EsuOnly {
+            release,
+            ended,
+            esu_until,
+        } => (
+            YELLOW,
+            format!("{release}: free updates ended {ended}; ESU only, until {esu_until}"),
+        ),
+        Support::Ended { release, ended } => {
+            (RED, format!("{release}: OUT OF SUPPORT since {ended}"))
+        }
+        Support::Unknown { reason } => (YELLOW, format!("unknown ({reason})")),
+    };
+    if colour {
+        let plain = Style::new().fg_color(style.get_fg_color());
+        format!("{plain}{text}{plain:#}")
+    } else {
+        text
+    }
+}
+
+/// The whole report as Markdown, every missing CVE included, for saving or sending.
+pub fn markdown(f: &Facts, a: &Assessment) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    let verdict = match a.verdict {
+        Verdict::UpToDate => "Up to date",
+        Verdict::Behind => "Behind",
+        Verdict::Unknown => "Unknown",
+    };
+    let _ = writeln!(s, "# PatchProof report: {verdict}\n");
+    let _ = writeln!(s, "| | |\n|---|---|");
+    let _ = writeln!(s, "| Computer | {} |", f.describe());
+    let _ = writeln!(
+        s,
+        "| Edition | {} |",
+        f.edition.as_deref().unwrap_or("could not read")
+    );
+    let _ = writeln!(s, "| Build | {} |", a.build);
+    let _ = writeln!(
+        s,
+        "| Product | {} |",
+        a.product.as_deref().unwrap_or("not matched")
+    );
+    let _ = writeln!(s, "| Support | {} |", support_line(&a.support, false));
+    let _ = writeln!(s, "| Facts collected | {} |", f.collected_at);
+    let _ = writeln!(
+        s,
+        "| Data | Microsoft Security Update Guide since {}, fetched {} |",
+        a.data_since, a.data_fetched
+    );
+    if let Some(k) = &a.kev {
+        let _ = writeln!(s, "| Exploited list | {k} |");
+    }
+    let _ = writeln!(s, "| PatchProof | {} |\n", env!("CARGO_PKG_VERSION"));
+    let c = &a.counts;
+    let _ = writeln!(
+        s,
+        "Checked {} CVEs: {} fixed, {} missing ({} critical, {} known to be exploited), {} could not be checked, {} with nothing to install.\n",
+        c.cves, c.fixed, c.missing, c.critical, c.exploited, c.unchecked, c.nothing_to_install
+    );
+    for r in &a.reasons {
+        let _ = writeln!(s, "- **Why unknown:** {r}");
+    }
+    if let (Verdict::Behind, Some(l)) = (a.verdict, &a.latest) {
+        let _ = writeln!(
+            s,
+            "\n**Install KB{}** (build {}, {}) with Windows Update. It is cumulative: it includes every fix below.\n",
+            l.kb, l.build, l.month
+        );
+    }
+    for m in &a.months {
+        let _ = writeln!(
+            s,
+            "\n## {} (released {}): {} missing\n",
+            m.month,
+            m.released,
+            m.missing.len()
+        );
+        let _ = writeln!(
+            s,
+            "| CVE | Severity | Score | Impact | Fixed in | Exploited |\n|---|---|---|---|---|---|"
+        );
+        for x in &m.missing {
+            let _ = writeln!(
+                s,
+                "| {} | {} | {} | {} | KB{} ({}) | {} |",
+                x.cve,
+                x.severity.as_deref().unwrap_or(""),
+                x.score.as_deref().unwrap_or(""),
+                x.impact.as_deref().unwrap_or(""),
+                x.kb,
+                x.fixed_in,
+                if x.exploited { "yes" } else { "" }
+            );
+        }
+    }
+    if !a.unchecked.is_empty() {
+        let _ = writeln!(s, "\n## Could not be checked\n\n{}", a.unchecked.join(", "));
+    }
+    if !a.notes.is_empty() {
+        let _ = writeln!(s, "\n## Notes\n");
+        for n in &a.notes {
+            let _ = writeln!(s, "- {n}");
+        }
+    }
+    s
 }
 
 #[derive(Serialize)]

@@ -20,6 +20,7 @@ const FACTS_FILE: &str = "patchproof-facts.json";
 enum Choice {
     Check,
     CheckAll,
+    Report,
     Refresh,
     Facts,
     Save,
@@ -34,6 +35,10 @@ fn items() -> Vec<(Choice, &'static str)> {
         v.extend([
             (Choice::Check, "Check this computer"),
             (Choice::CheckAll, "Check and list every missing CVE"),
+            (
+                Choice::Report,
+                "Check and save a report file to send or keep",
+            ),
             (Choice::Refresh, "Download the newest data"),
             (Choice::Facts, "Show what is read about this computer"),
             (
@@ -98,6 +103,13 @@ pub fn run(base: AuditArgs) -> Result<i32, String> {
             Choice::Check => audit(args).map(drop),
             Choice::CheckAll => {
                 args.all = true;
+                audit(args).map(drop)
+            }
+            Choice::Report => {
+                let day = patchproof::data::utc_date(jiff::Timestamp::now());
+                let name = format!("patchproof-report-{day}.md");
+                args.report =
+                    Some(std::path::absolute(&name).unwrap_or_else(|_| PathBuf::from(name)));
                 audit(args).map(drop)
             }
             Choice::Refresh => update(UpdateArgs { data: args.data }).map(drop),

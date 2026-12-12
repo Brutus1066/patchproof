@@ -6,6 +6,7 @@
 //! kept in a small file so later checks can work offline.
 
 use crate::facts::{Facts, Kind};
+use crate::lifecycle::{Lifecycle, Release};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Read;
@@ -14,6 +15,7 @@ use std::time::Duration;
 
 pub const DATA_SCHEMA: u32 = 1;
 pub const MSRC_URL: &str = "https://api.msrc.microsoft.com/sug/v2.0/en-US/affectedProduct";
+pub const EOL_URL: &str = "https://endoflife.date/api/v1/products";
 pub const KEV_URL: &str =
     "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 const PAGE: usize = 500;
@@ -80,6 +82,9 @@ pub struct Data {
     pub products: Vec<String>,
     pub rows: Vec<Row>,
     pub kev: Option<Kev>,
+    /// Support end dates for this Windows build (missing in files saved before they existed).
+    #[serde(default)]
+    pub lifecycle: Option<Lifecycle>,
 }
 
 /// Where the data for a computer is kept.
@@ -230,6 +235,7 @@ pub struct Fetcher {
     agent: ureq::Agent,
     pub msrc_url: String,
     pub kev_url: String,
+    pub eol_url: String,
 }
 
 impl Default for Fetcher {
@@ -259,6 +265,7 @@ impl Fetcher {
             agent,
             msrc_url: pick("PATCHPROOF_MSRC_URL", MSRC_URL),
             kev_url: pick("PATCHPROOF_KEV_URL", KEV_URL),
+            eol_url: pick("PATCHPROOF_EOL_URL", EOL_URL),
         }
     }
 
@@ -367,6 +374,39 @@ impl Fetcher {
             products,
             rows,
             kev: None,
+            lifecycle: None,
+        })
+    }
+
+    /// The support dates of every Windows release with this computer's build number.
+    pub fn lifecycle(&self, facts: &Facts) -> Result<Lifecycle, String> {
+        let product = match facts.kind {
+            Kind::Client => "windows",
+            Kind::Server | Kind::ServerCore => "windows-server",
+        };
+        let url = format!("{}/{product}/", self.eol_url.trim_end_matches('/'));
+        let doc = self.get_json(&url, &[], 4 << 20)?;
+        let list = doc
+            .pointer("/result/releases")
+            .and_then(Value::as_array)
+            .ok_or("the lifecycle data has no list of releases")?;
+        let [a, b, c] = facts.build.branch();
+        let want = format!("{a}.{b}.{c}");
+        let releases = list
+            .iter()
+            .filter(|r| r.pointer("/latest/name").and_then(Value::as_str) == Some(want.as_str()))
+            .filter_map(|r| {
+                Some(Release {
+                    name: text(r, "name")?,
+                    label: text(r, "label")?,
+                    eol: text(r, "eolFrom"),
+                    esu: text(r, "eoesFrom"),
+                })
+            })
+            .collect();
+        Ok(Lifecycle {
+            source: url,
+            releases,
         })
     }
 
