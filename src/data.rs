@@ -171,10 +171,15 @@ pub fn parse_row(v: &Value) -> Option<(String, Row)> {
         .map(|kbs| {
             kbs.iter()
                 .filter_map(|k| {
+                    let build = text(k, "fixedBuildNumber");
+                    let kb = text(k, "articleName");
+                    if kb.is_none() && build.is_none() {
+                        return None;
+                    }
                     Some(Fix {
-                        kb: text(k, "articleName")?,
+                        kb: kb.unwrap_or_default(),
                         kind: text(k, "downloadName").unwrap_or_default(),
-                        build: text(k, "fixedBuildNumber"),
+                        build,
                         reboot: text(k, "rebootRequired"),
                         supersedes: text(k, "supercedence"),
                     })
@@ -320,6 +325,7 @@ impl Fetcher {
                 &[
                     ("$filter", &filter),
                     ("$orderby", "id"),
+                    ("$count", "true"),
                     ("$top", &top),
                     ("$skip", &skip),
                 ],
@@ -355,9 +361,10 @@ impl Fetcher {
                 ));
             }
         }
-        if let Some(t) = total
-            && (rows.len() as u64) < t
-        {
+        let Some(t) = total else {
+            return Err("Microsoft's answer did not say how many rows there are, so a complete download cannot be confirmed".into());
+        };
+        if (rows.len() as u64) < t {
             return Err(format!(
                 "Microsoft reported {t} rows but sent {}; the list changed while downloading, try again",
                 rows.len()
@@ -451,14 +458,17 @@ mod tests {
                  "rebootRequired": "Yes", "fixedBuildNumber": "10.0.26300.10248"},
                 {"articleName": "5135659", "downloadName": "Security Hotpatch Update", "rebootRequired": "No",
                  "fixedBuildNumber": "10.0.26300.10185"},
-                {"downloadName": "no article name: skipped"}
+                {"downloadName": "Security Update", "fixedBuildNumber": "10.0.26300.1"},
+                {"downloadName": "no article name and no build: skipped"}
             ]
         });
         let (product, row) = parse_row(&v).unwrap();
         assert_eq!(product, "Windows 11 Version 26H2 for x64-based Systems");
         assert_eq!(row.month, "2026-Dec");
         assert_eq!(row.released, "2026-12-10");
-        assert_eq!(row.fixes.len(), 2);
+        assert_eq!(row.fixes.len(), 3);
+        // a build without a KB number is kept
+        assert_eq!(row.fixes[2].kb, "");
         assert!(!row.fixes[0].is_hotpatch() && row.fixes[1].is_hotpatch());
         assert_eq!(row.fixes[0].supersedes.as_deref(), Some("5132061"));
         assert!(row.action);

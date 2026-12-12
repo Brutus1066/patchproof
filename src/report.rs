@@ -145,6 +145,15 @@ pub fn facts(f: &Facts) {
     println!();
 }
 
+/// "KB5132061", or a plain note when Microsoft gave a build but no KB number.
+fn kb(number: &str) -> String {
+    if number.is_empty() {
+        "(no KB number listed)".into()
+    } else {
+        format!("KB{number}")
+    }
+}
+
 fn day(ts: &str) -> &str {
     ts.get(..10).unwrap_or(ts)
 }
@@ -245,8 +254,10 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
                     ""
                 };
                 println!(
-                    "{BOLD}KB{}{BOLD:#} (build {}, {}) with Windows Update.{restart}",
-                    l.kb, l.build, l.month
+                    "{BOLD}{}{BOLD:#} (build {}, {}) with Windows Update.{restart}",
+                    kb(&l.kb),
+                    l.build,
+                    l.month
                 );
                 label("");
                 println!("{DIM}It is cumulative: it includes every older fix below.{DIM:#}");
@@ -255,8 +266,11 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
             _ => {
                 label("Newest");
                 println!(
-                    "KB{} (build {}, {}); this computer has build {}",
-                    l.kb, l.build, l.month, a.build
+                    "{} (build {}, {}); this computer has build {}",
+                    kb(&l.kb),
+                    l.build,
+                    l.month,
+                    a.build
                 );
                 println!();
             }
@@ -288,11 +302,11 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
                 String::new()
             };
             println!(
-                "    {:<16} {sev_style}{sev:<9}{sev_style:#} {:>4}  {:<24} {DIM}KB{}{DIM:#}{kev}",
+                "    {:<16} {sev_style}{sev:<9}{sev_style:#} {:>4}  {:<24} {DIM}{}{DIM:#}{kev}",
                 x.cve,
                 x.score.as_deref().unwrap_or(""),
                 x.impact.as_deref().unwrap_or(""),
-                x.kb
+                kb(&x.kb)
             );
         }
         if shown < m.missing.len() {
@@ -415,8 +429,10 @@ pub fn markdown(f: &Facts, a: &Assessment) -> String {
     if let (Verdict::Behind, Some(l)) = (a.verdict, &a.latest) {
         let _ = writeln!(
             s,
-            "\n**Install KB{}** (build {}, {}) with Windows Update. It is cumulative: it includes every fix below.\n",
-            l.kb, l.build, l.month
+            "\n**Install {}** (build {}, {}) with Windows Update. It is cumulative: it includes every fix below.\n",
+            kb(&l.kb),
+            l.build,
+            l.month
         );
     }
     for m in &a.months {
@@ -434,12 +450,12 @@ pub fn markdown(f: &Facts, a: &Assessment) -> String {
         for x in &m.missing {
             let _ = writeln!(
                 s,
-                "| {} | {} | {} | {} | KB{} ({}) | {} |",
+                "| {} | {} | {} | {} | {} ({}) | {} |",
                 x.cve,
                 x.severity.as_deref().unwrap_or(""),
                 x.score.as_deref().unwrap_or(""),
                 x.impact.as_deref().unwrap_or(""),
-                x.kb,
+                kb(&x.kb),
                 x.fixed_in,
                 if x.exploited { "yes" } else { "" }
             );

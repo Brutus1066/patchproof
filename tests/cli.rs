@@ -412,7 +412,7 @@ fn stale_data_cannot_prove_up_to_date() {
         v["assessment"]["reasons"][0]
             .as_str()
             .unwrap()
-            .contains("days old")
+            .contains("after this data was downloaded")
     );
     // behind is still proven
     assert_eq!(
@@ -666,7 +666,11 @@ fn lifecycle_failure_is_a_note() {
         _ => (500, "down".into()),
     });
     let (code, out, err) = env.run(&server, &["--facts", env.facts(9974).to_str().unwrap()]);
-    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(code, 3, "{out}{err}");
+    assert!(
+        out.contains("an out-of-support version would also look like this"),
+        "{out}"
+    );
     assert!(
         err.contains("support end dates could not be loaded"),
         "{err}"
@@ -796,5 +800,71 @@ fn reports_are_written() {
     assert!(
         err.contains("--report needs a file ending in .md or .json"),
         "{err}"
+    );
+}
+
+#[test]
+fn an_answer_without_a_row_count_is_refused() {
+    let env = Env::new();
+    let all = rows(10, 4);
+    let server = serve(move |path, query| match path {
+        "/msrc" => {
+            let (_, body) = page(&all, query);
+            let mut v: Value = serde_json::from_str(&body).unwrap();
+            v.as_object_mut().unwrap().remove("@odata.count");
+            (200, v.to_string())
+        }
+        "/eol/windows/" => eol(),
+        _ => kev(),
+    });
+    let (code, _, err) = env.run(&server, &["--facts", env.facts(9974).to_str().unwrap()]);
+    assert_eq!(code, 1);
+    assert!(err.contains("did not say how many rows"), "{err}");
+    let log = server.log.lock().unwrap();
+    assert!(
+        log.iter()
+            .any(|l| l.contains("%24count=true") || l.contains("$count=true")),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn without_cisas_list_fail_on_cannot_rule_out_exploited() {
+    let env = Env::new();
+    let all = important_only();
+    let server = serve(move |path, query| match path {
+        "/msrc" => page(&all, query),
+        "/eol/windows/" => eol(),
+        _ => (403, "denied".into()),
+    });
+    let f = env.facts(9711);
+    assert_eq!(
+        env.run(
+            &server,
+            &[
+                "--facts",
+                f.to_str().unwrap(),
+                "--json",
+                "--fail-on",
+                "exploited"
+            ]
+        )
+        .0,
+        2
+    );
+    assert_eq!(
+        env.run(
+            &server,
+            &[
+                "--facts",
+                f.to_str().unwrap(),
+                "--json",
+                "--offline",
+                "--fail-on",
+                "critical"
+            ]
+        )
+        .0,
+        2
     );
 }

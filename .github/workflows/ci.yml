@@ -32,3 +32,12 @@ jobs:
       - name: Read this Windows computer
         if: runner.os == 'Windows'
         run: cargo run --locked -- facts
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.89 --profile minimal
+      - run: cargo +1.89 check --all-targets --locked

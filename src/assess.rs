@@ -116,12 +116,13 @@ fn fixes_here<'a>(row: &'a Row, build: &Build) -> impl Iterator<Item = (&'a Fix,
         .filter(move |(_, b)| b.same_branch(build))
 }
 
-/// Normal updates in the data for this Windows version: release date and build.
+/// Normal updates in the data for this Windows version: release date and build. Rows
+/// without a release date are left out, so they can never cover anything.
 type Normal = Vec<(String, Build)>;
 
 fn normal_updates(data: &Data, build: &Build) -> Normal {
     let mut out: Normal = Vec::new();
-    for row in &data.rows {
+    for row in data.rows.iter().filter(|r| !r.released.is_empty()) {
         for (f, b) in fixes_here(row, build) {
             if !f.is_hotpatch() && !out.iter().any(|(d, x)| *x == b && *d <= row.released) {
                 out.retain(|(_, x)| *x != b);
@@ -132,6 +133,87 @@ fn normal_updates(data: &Data, build: &Build) -> Normal {
     out
 }
 
+/// The KB numbers in a "supersedes" value (it may list several).
+fn kb_numbers(s: &str) -> impl Iterator<Item = &str> {
+    s.split(|c: char| !c.is_ascii_digit())
+        .filter(|p| !p.is_empty())
+}
+
+/// A hotpatch build sits on a baseline: a normal update, followed by hotpatches that each
+/// supersede the one before. Only fixes in that baseline or in the chain are on the
+/// computer, whatever their build numbers say.
+#[derive(Debug, Default)]
+struct Chain {
+    /// The hotpatch KBs from this build back to the baseline.
+    kbs: std::collections::HashSet<String>,
+    /// The baseline's build, if the chain could be followed to it.
+    baseline: Option<Build>,
+}
+
+fn hotpatch_chain(data: &Data, build: &Build) -> Option<Chain> {
+    use std::collections::{HashMap, HashSet};
+    let mut kind: HashMap<&str, bool> = HashMap::new(); // KB -> is hotpatch
+    let mut builds: HashMap<&str, HashSet<Build>> = HashMap::new();
+    let mut supersedes: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for row in &data.rows {
+        for (f, b) in fixes_here(row, build) {
+            kind.insert(f.kb.as_str(), f.is_hotpatch());
+            builds.entry(f.kb.as_str()).or_default().insert(b);
+            let set = supersedes.entry(f.kb.as_str()).or_default();
+            set.extend(
+                f.supersedes
+                    .as_deref()
+                    .map(kb_numbers)
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+    }
+    let own: HashSet<&str> = kind
+        .iter()
+        .filter(|(kb, hot)| **hot && !kb.is_empty() && builds[*kb].contains(build))
+        .map(|(kb, _)| *kb)
+        .collect();
+    if own.is_empty() {
+        return None;
+    }
+    let mut chain = Chain {
+        kbs: own.iter().map(|k| k.to_string()).collect(),
+        baseline: None,
+    };
+    let [mut cur] = own.into_iter().collect::<Vec<_>>()[..] else {
+        return Some(chain); // two hotpatch KBs with this build: the baseline stays unknown
+    };
+    for _ in 0..36 {
+        let next: Vec<&str> = supersedes.get(cur).into_iter().flatten().copied().collect();
+        let [next] = next[..] else { break };
+        match kind.get(next) {
+            Some(true) => {
+                if !chain.kbs.insert(next.to_string()) {
+                    break; // a loop
+                }
+                cur = next;
+            }
+            Some(false) => {
+                if let [b] = builds[next].iter().collect::<Vec<_>>()[..] {
+                    chain.baseline = Some(*b);
+                }
+                break;
+            }
+            None => break, // older than the data
+        }
+    }
+    Some(chain)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    NothingToInstall,
+    Fixed,
+    Unchecked,
+    Missing,
+}
+
 enum State {
     Fixed,
     Missing(Build, String),
@@ -139,26 +221,65 @@ enum State {
     NothingToInstall,
 }
 
-fn judge(row: &Row, build: &Build, normal: &Normal) -> State {
-    if !row.action || row.fixes.is_empty() {
+impl State {
+    fn rank(&self) -> Rank {
+        match self {
+            State::NothingToInstall => Rank::NothingToInstall,
+            State::Fixed => Rank::Fixed,
+            State::Unchecked => Rank::Unchecked,
+            State::Missing(..) => Rank::Missing,
+        }
+    }
+}
+
+/// Whether a fix is on this computer: yes, no, or cannot tell.
+fn has_fix(
+    fix: &Fix,
+    b: Build,
+    row: &Row,
+    build: Build,
+    normal: &Normal,
+    chain: Option<&Chain>,
+) -> Option<bool> {
+    // A later normal update at or below `upto` that came out no earlier than the row.
+    let later_normal = |upto: Build| {
+        !row.released.is_empty()
+            && normal
+                .iter()
+                .any(|(day, n)| day.as_str() >= row.released.as_str() && *n > b && *n <= upto)
+    };
+    match (fix.is_hotpatch(), chain) {
+        (false, _) if b > build => Some(false),
+        (false, None) => Some(true),
+        (false, Some(c)) => c.baseline.map(|base| b <= base),
+        (true, None) => Some(later_normal(build)),
+        (true, Some(c)) if c.kbs.contains(&fix.kb) => Some(true),
+        (true, Some(c)) => match c.baseline {
+            Some(base) if later_normal(base) => Some(true),
+            Some(_) => Some(false),
+            None if b < build => None,
+            None => Some(false),
+        },
+    }
+}
+
+fn judge(row: &Row, build: &Build, normal: &Normal, chain: Option<&Chain>) -> State {
+    if !row.action || (row.fixes.is_empty() && row.cve.starts_with("ADV")) {
         return State::NothingToInstall;
     }
     let fixes: Vec<(&Fix, Build)> = fixes_here(row, build).collect();
     if fixes.is_empty() {
         return State::Unchecked;
     }
-    let fixed = fixes.iter().any(|(f, b)| {
-        if !f.is_hotpatch() {
-            return b <= build;
-        }
-        // exactly this hotpatch, or a later cumulative update that this build has
-        b == build
-            || normal
-                .iter()
-                .any(|(day, n)| day.as_str() >= row.released.as_str() && n > b && n <= build)
-    });
-    if fixed {
+    let answers: Vec<Option<bool>> = fixes
+        .iter()
+        .map(|(f, b)| has_fix(f, *b, row, *build, normal, chain))
+        .collect();
+    if answers.contains(&Some(true)) {
         return State::Fixed;
+    }
+    if answers.contains(&None) {
+        return State::Unchecked;
     }
     // Point to the normal update if there is one: anyone can install it.
     let best = fixes
@@ -168,6 +289,29 @@ fn judge(row: &Row, build: &Build, normal: &Normal) -> State {
         .or_else(|| fixes.iter().min_by_key(|(_, b)| *b))
         .expect("fixes is not empty");
     State::Missing(best.1, best.0.kb.clone())
+}
+
+/// The second Tuesday of a month, when Microsoft releases security updates (around 17:00 UTC).
+fn patch_tuesday(year: i16, month: i8) -> jiff::Timestamp {
+    let first = jiff::civil::date(year, month, 1);
+    let offset = (9 - first.weekday().to_monday_one_offset()) % 7; // days to the first Tuesday
+    let day = first
+        .checked_add(jiff::Span::new().days(i64::from(offset) + 7))
+        .expect("valid date");
+    jiff::tz::TimeZone::UTC
+        .to_timestamp(day.at(18, 0, 0, 0))
+        .expect("valid time")
+}
+
+/// The most recent Patch Tuesday at or before `now`.
+pub fn latest_patch_tuesday(now: jiff::Timestamp) -> jiff::Timestamp {
+    let today = crate::data::utc_date(now);
+    let this = patch_tuesday(today.year(), today.month());
+    if this <= now {
+        return this;
+    }
+    let prev = today.first_of_month().yesterday().expect("valid date");
+    patch_tuesday(prev.year(), prev.month())
 }
 
 fn month_order(month: &str, released: &str) -> (String, String) {
@@ -260,15 +404,37 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
     }
 
     let normal = normal_updates(data, &build);
+    let chain = if a.hotpatch {
+        hotpatch_chain(data, &build)
+    } else {
+        None
+    };
     let mut no_hotpatch = 0usize;
     let mut months: Vec<Month> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    // Every row of a CVE is judged; the worst answer counts.
+    let mut order: Vec<&str> = Vec::new();
+    let mut by_cve: std::collections::HashMap<&str, Vec<&Row>> = std::collections::HashMap::new();
     for row in &data.rows {
-        if !seen.insert(row.cve.as_str()) {
-            continue;
+        let rows = by_cve.entry(row.cve.as_str()).or_default();
+        if rows.is_empty() {
+            order.push(row.cve.as_str());
         }
+        rows.push(row);
+    }
+    for cve in order {
+        let mut judged: Vec<(&Row, State)> = by_cve[cve]
+            .iter()
+            .map(|r| (*r, judge(r, &build, &normal, chain.as_ref())))
+            .collect();
+        // worst first; among missing ones, the newest row
+        judged.sort_by(|(ra, sa), (rb, sb)| {
+            sb.rank()
+                .cmp(&sa.rank())
+                .then(rb.released.cmp(&ra.released))
+        });
+        let (row, state) = judged.swap_remove(0);
         a.counts.cves += 1;
-        match judge(row, &build, &normal) {
+        match state {
             State::Fixed => a.counts.fixed += 1,
             State::NothingToInstall => a.counts.nothing_to_install += 1,
             State::Unchecked => {
@@ -335,6 +501,17 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
         ));
     } else if a.counts.fixed == 0 {
         reasons.push("the data has no CVE with an update to compare against".into());
+    } else if let Some(pt) = data
+        .fetched_at
+        .parse::<jiff::Timestamp>()
+        .ok()
+        .filter(|f| *f < latest_patch_tuesday(now))
+        .map(|_| latest_patch_tuesday(now))
+    {
+        reasons.push(format!(
+            "Microsoft released updates on {} after this data was downloaded, so newer fixes may be missing; run `patchproof update`",
+            crate::data::utc_date(pt)
+        ));
     } else if let Some(d) = age.filter(|d| *d > STALE_DAYS) {
         reasons.push(format!(
             "the data is {d} days old, so newer updates may exist; run `patchproof update`"
@@ -374,6 +551,12 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
             }
         }
         Support::Supported { until: None, .. } => {}
+        Support::Unknown { reason } if a.verdict == Verdict::UpToDate => {
+            a.verdict = Verdict::Unknown;
+            reasons.push(format!(
+                "every listed fix is installed, but whether Microsoft still makes updates for this Windows version is unknown ({reason}); an out-of-support version would also look like this"
+            ));
+        }
         Support::Unknown { reason } => notes.push(format!(
             "whether Microsoft still supports this Windows version is unknown: {reason}"
         )),
@@ -471,7 +654,11 @@ mod tests {
     fn data() -> Data {
         let oct = || fix("5127648", "Security Update", "10.0.26100.9711");
         let nov = || fix("5132061", "Security Update", "10.0.26100.9974");
-        let nov_hot = || fix("5132043", "Security Hotpatch Update", "10.0.26100.9911");
+        // the real link: November's hotpatch sits on October's update
+        let nov_hot = || Fix {
+            supersedes: Some("5127648".into()),
+            ..fix("5132043", "Security Hotpatch Update", "10.0.26100.9911")
+        };
         Data {
             schema: DATA_SCHEMA,
             source: "test".into(),
@@ -707,7 +894,13 @@ mod tests {
         d.fetched_at = "2026-10-01T00:00:00Z".into();
         let a = assess(&facts(9974), &d, now());
         assert_eq!(a.verdict, Verdict::Unknown);
-        assert!(a.reasons[0].contains("72 days old"));
+        assert!(
+            a.reasons[0].contains(
+                "Microsoft released updates on 2026-12-08 after this data was downloaded"
+            ),
+            "{:?}",
+            a.reasons
+        );
         // a proven gap does not need fresh data
         assert_eq!(assess(&facts(9711), &d, now()).verdict, Verdict::Behind);
     }
@@ -760,16 +953,194 @@ mod tests {
             "{:?}",
             a.notes
         );
-        // no lifecycle data: noted, verdict unchanged
+        // no lifecycle data: cannot be called up to date
         let mut d = data();
         d.lifecycle = None;
         let a = assess(&facts(9974), &d, now());
-        assert_eq!(a.verdict, Verdict::UpToDate);
+        assert_eq!(a.verdict, Verdict::Unknown);
+        assert!(a.reasons[0].contains("an out-of-support version would also look like this"));
+        // but behind is still behind, with a note
+        let a = assess(&facts(9711), &d, now());
+        assert_eq!(a.verdict, Verdict::Behind);
         assert!(
             a.notes
                 .iter()
                 .any(|n| n.contains("still supports this Windows version is unknown"))
         );
+    }
+
+    #[test]
+    fn a_later_hotpatch_does_not_have_normal_only_fixes_from_after_its_baseline() {
+        // December hotpatch 10185 supersedes November's hotpatch, which sits on October's 9711
+        let mut d = data();
+        let dec_hot = Fix {
+            supersedes: Some("5132043".into()),
+            ..fix("5135659", "Security Hotpatch Update", "10.0.26100.10185")
+        };
+        d.rows.push(row(
+            "CVE-D",
+            "2026-Dec",
+            "2026-12-08",
+            "Important",
+            vec![
+                fix("5135566", "Security Update", "10.0.26100.10248"),
+                dec_hot,
+            ],
+        ));
+        // November, fixed only by the normal update 9974: not in the chain
+        d.rows.push(row(
+            "CVE-N",
+            "2026-Nov",
+            "2026-11-10",
+            "Important",
+            vec![fix("5132061", "Security Update", "10.0.26100.9974")],
+        ));
+        let a = assess(&facts(10185), &d, now());
+        assert!(a.hotpatch);
+        assert_eq!(a.verdict, Verdict::Behind, "{:?}", a.reasons);
+        let missing: Vec<&str> = a
+            .months
+            .iter()
+            .flat_map(|m| &m.missing)
+            .map(|m| m.cve.as_str())
+            .collect();
+        // 9974 <= 10185 as numbers, but the hotpatched PC does not have it
+        assert_eq!(missing, ["CVE-N"]);
+        // October's fixes (the baseline) and November's hotpatch (in the chain) are there
+        assert_eq!(a.counts.fixed, 5);
+    }
+
+    #[test]
+    fn a_hotpatch_chain_that_cannot_be_followed_is_unknown() {
+        let mut d = data();
+        for r in &mut d.rows {
+            for f in &mut r.fixes {
+                f.supersedes = None;
+            }
+        }
+        let a = assess(&facts(9911), &d, now());
+        assert!(a.hotpatch);
+        assert_eq!(a.verdict, Verdict::Unknown);
+        // the October fixes cannot be placed: below the build, baseline unknown
+        assert_eq!(a.unchecked, ["CVE-1", "CVE-4"]);
+    }
+
+    #[test]
+    fn every_row_of_a_cve_counts_in_either_order() {
+        let fixed_row = || {
+            row(
+                "CVE-X",
+                "2026-Oct",
+                "2026-10-13",
+                "Important",
+                vec![fix("5127648", "Security Update", "10.0.26100.9711")],
+            )
+        };
+        let missing_row = || {
+            row(
+                "CVE-X",
+                "2026-Nov",
+                "2026-11-10",
+                "Critical",
+                vec![fix("5132061", "Security Update", "10.0.26100.9974")],
+            )
+        };
+        for order in [[fixed_row(), missing_row()], [missing_row(), fixed_row()]] {
+            let mut d = data();
+            d.rows.extend(order);
+            let a = assess(&facts(9711), &d, now());
+            let x: Vec<&Missing> = a
+                .months
+                .iter()
+                .flat_map(|m| &m.missing)
+                .filter(|m| m.cve == "CVE-X")
+                .collect();
+            assert_eq!(x.len(), 1, "counted once");
+            assert_eq!(x[0].kb, "5132061");
+            assert_eq!(x[0].severity.as_deref(), Some("Critical"));
+        }
+        // a row with nothing to install does not hide a row with a fix
+        for order in [
+            [
+                row("CVE-Y", "2026-Oct", "2026-10-13", "Important", vec![]),
+                missing_row(),
+            ],
+            [
+                missing_row(),
+                row("CVE-Y", "2026-Oct", "2026-10-13", "Important", vec![]),
+            ],
+        ] {
+            let mut d = data();
+            let mut order = order;
+            order[0].cve = "CVE-Y".into();
+            order[1].cve = "CVE-Y".into();
+            d.rows.extend(order);
+            let a = assess(&facts(9711), &d, now());
+            assert!(
+                a.months
+                    .iter()
+                    .flat_map(|m| &m.missing)
+                    .any(|m| m.cve == "CVE-Y")
+            );
+        }
+    }
+
+    #[test]
+    fn a_cve_without_any_fix_cannot_be_checked() {
+        let mut d = data();
+        d.rows
+            .push(row("CVE-Z", "2026-Nov", "2026-11-10", "Critical", vec![]));
+        let a = assess(&facts(9974), &d, now());
+        assert_eq!(a.verdict, Verdict::Unknown);
+        assert_eq!(a.unchecked, ["CVE-Z"]);
+    }
+
+    #[test]
+    fn rows_without_a_date_never_cover_a_hotpatch_fix() {
+        let mut d = data();
+        let mut r = row(
+            "CVE-H",
+            "2026-Nov",
+            "",
+            "Important",
+            vec![fix(
+                "5132043",
+                "Security Hotpatch Update",
+                "10.0.26100.9911",
+            )],
+        );
+        r.released.clear();
+        d.rows.push(r);
+        // without a date, "a normal update released the same day or later" cannot be shown
+        let a = assess(&facts(9974), &d, now());
+        assert!(
+            a.months
+                .iter()
+                .flat_map(|m| &m.missing)
+                .any(|m| m.cve == "CVE-H")
+        );
+    }
+
+    #[test]
+    fn data_from_before_the_latest_patch_tuesday_is_not_enough() {
+        // fetched 2026-11-12, checked 2026-12-12: only 30 days, but December 8 came out between
+        let mut d = data();
+        d.fetched_at = "2026-11-12T00:00:00Z".into();
+        let a = assess(&facts(9974), &d, now());
+        assert_eq!(a.verdict, Verdict::Unknown);
+        assert!(a.reasons[0].contains("2026-12-08"));
+    }
+
+    #[test]
+    fn patch_tuesday_is_the_second_tuesday_after_release_time() {
+        let at = |s: &str| latest_patch_tuesday(s.parse().unwrap()).to_string();
+        assert_eq!(at("2026-12-12T00:00:00Z"), "2026-12-08T18:00:00Z");
+        assert_eq!(at("2026-12-08T17:59:00Z"), "2026-11-10T18:00:00Z");
+        assert_eq!(at("2026-12-08T18:00:00Z"), "2026-12-08T18:00:00Z");
+        assert_eq!(at("2026-10-31T00:00:00Z"), "2026-10-13T18:00:00Z");
+        assert_eq!(at("2027-01-05T00:00:00Z"), "2026-12-08T18:00:00Z");
+        // a month that starts on a Tuesday: September 2026 starts on Tuesday the 1st
+        assert_eq!(at("2026-09-30T00:00:00Z"), "2026-09-08T18:00:00Z");
     }
 
     #[test]

@@ -265,7 +265,10 @@ fn check_report_name(path: Option<&Path>) -> Result<(), String> {
 
 fn exit_code(a: &patchproof::assess::Assessment, fail_on: FailOn) -> i32 {
     let c = &a.counts;
+    // Without CISA's list, "exploited" cannot be ruled out: any gap fails.
+    let kev_missing = a.kev.is_none();
     match (a.verdict, fail_on) {
+        (Verdict::Behind, _) if kev_missing => 2,
         (Verdict::Behind, FailOn::Critical) if c.critical == 0 && c.exploited == 0 => 0,
         (Verdict::Behind, FailOn::Exploited) if c.exploited == 0 => 0,
         (v, _) => v.exit_code(),
@@ -283,7 +286,12 @@ fn audit(a: AuditArgs) -> Result<i32, String> {
     } else {
         None
     };
-    let fresh_enough = matches!(&saved, Some(Ok(d)) if d.age_days(now) == Some(0) && d.since <= data::since(data::utc_date(now), a.data.months));
+    // Saved data is reused if it is from today, covers the months asked for, and was
+    // downloaded after Microsoft's latest release.
+    let fresh_enough = matches!(&saved, Some(Ok(d))
+        if d.age_days(now) == Some(0)
+            && d.since <= data::since(data::utc_date(now), a.data.months)
+            && d.fetched_at.parse::<jiff::Timestamp>().is_ok_and(|t| t >= patchproof::assess::latest_patch_tuesday(now)));
     let mut note = None;
     let d = if a.offline {
         match saved {

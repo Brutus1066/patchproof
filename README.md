@@ -2,7 +2,7 @@
 
 Is this Windows PC missing security updates, and does Microsoft still make them for it? PatchProof reads the PC's exact build and edition, gets Microsoft's own fix data for that Windows version, and checks it **CVE by CVE**. The answer is **up to date**, **behind** (with what is missing and the update to install) or **unknown** (with the reason). It also says when the Windows version stops getting updates. It never guesses, and it never installs or changes anything in Windows.
 
-![PatchProof showing a made-up PC that is behind by two months](docs/screenshot.png)
+![PatchProof showing a made-up PC that is behind by two months](https://raw.githubusercontent.com/Brutus1066/patchproof/main/docs/screenshot.png)
 
 Output of `patchproof demo`, rendered as an image. The demo's computer and CVE names are made up.
 
@@ -70,9 +70,9 @@ The file holds the Windows edition, build, architecture, restart state and time.
 1. **Read the build.** For example `10.0.26100.9974`: the Windows version and the update revision. The registry often calls Windows 11 "Windows 10", so the build number decides.
 2. **Get Microsoft's rows** for exactly that product: version, architecture, and client, server or Server Core. A year of one product is about 1 MB.
 3. **Compare.** A CVE is fixed when the build is at or above a build Microsoft lists as fixing it. Cumulative updates contain all earlier fixes.
-4. **Hotpatch.** Hotpatch builds are numbered below the same month's normal update, so a hotpatch fix counts only on exactly that build, or on a later normal update.
+4. **Hotpatch.** A hotpatched PC runs a baseline update plus a chain of hotpatches, and its build number does not show which fixes that includes. PatchProof follows Microsoft's "supersedes" links from the PC's hotpatch back to the baseline, and counts only fixes in the baseline or the chain. If the chain cannot be followed, those CVEs are reported as not checkable.
 5. **Check support.** Microsoft gives each Windows version an end date, and Windows 11 has separate dates for Home and Pro and for Enterprise and Education. A PC whose version is out of support gets no new fixes, and Microsoft stops listing new vulnerabilities for it, so "nothing missing" proves nothing: the answer is unknown, with the date. Windows 10 22H2 is shown as getting updates only with Extended Security Updates (ESU); PatchProof cannot see whether a PC is enrolled.
-6. **Say unknown when unsure.** No matching product, more than one, a CVE with no usable build number, or data older than 35 days that shows nothing missing: the answer is unknown.
+6. **Say unknown when unsure.** No matching product, more than one, a CVE with no usable build number, support dates that could not be loaded, or data downloaded before Microsoft's latest monthly release (the second Tuesday): if nothing is missing, the answer is unknown, not up to date. A proven gap is always reported as behind. Every row Microsoft lists for a CVE is checked, and the worst answer counts.
 
 ## What it does not check
 
@@ -81,6 +81,7 @@ The file holds the Windows edition, build, architecture, restart state and time.
 - **Windows 8.1 and Server 2012 or older** are not supported.
 - **Linux is not audited.** Distributions backport fixes into older version numbers, so a build comparison would give wrong answers.
 - A pending restart is reported: an update may not be active until you restart.
+- Out-of-band updates released between Patch Tuesdays are only seen after `patchproof update`.
 
 If you need older Windows versions, [WES-NG](https://github.com/bitsadmin/wesng) works from `systeminfo` output. Other projects on GitHub are also named PatchProof; they check code patches and are unrelated.
 
