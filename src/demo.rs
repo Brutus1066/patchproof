@@ -64,7 +64,7 @@ pub fn data(now: jiff::Timestamp) -> Data {
         row(9, "2026-Dec", "2026-12-08", "Moderate", info, "4.4", dec()),
     ];
     rows.push(Row {
-        cve: "DEMO-ADV1".into(),
+        cve: "ADV-DEMO-1".into(),
         fixes: vec![],
         ..rows[0].clone()
     });

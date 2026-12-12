@@ -496,7 +496,7 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
         a.verdict = Verdict::Behind;
     } else if a.counts.unchecked > 0 {
         reasons.push(format!(
-            "{} CVE(s) list updates without a build number for this Windows version, so they cannot be checked",
+            "{} CVE(s) have no fix with a build number for this Windows version, so they cannot be checked",
             a.counts.unchecked
         ));
     } else if a.counts.fixed == 0 {
@@ -563,7 +563,7 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
     }
     if a.verdict == Verdict::Behind && a.counts.unchecked > 0 {
         notes.push(format!(
-            "{} more CVE(s) could not be checked (no build number listed)",
+            "{} more CVE(s) could not be checked (no fix with a build number for this Windows version)",
             a.counts.unchecked
         ));
     }
