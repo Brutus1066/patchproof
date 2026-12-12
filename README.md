@@ -1,5 +1,7 @@
 # PatchProof
 
+[![RepoShine 100/100](https://img.shields.io/badge/RepoShine-100%2F100-0b6e7a)](https://kindware.dev/reposhine/?repo=Brutus1066/patchproof) [![crates.io](https://img.shields.io/crates/v/patchproof)](https://crates.io/crates/patchproof)
+
 Is this Windows PC missing security updates, and does Microsoft still make them for it? PatchProof reads the PC's exact build and edition, gets Microsoft's own fix data for that Windows version, and checks it **CVE by CVE**. The answer is **up to date**, **behind** (with what is missing and the update to install) or **unknown** (with the reason). It also says when the Windows version stops getting updates. It never guesses, and it never installs or changes anything in Windows.
 
 ![PatchProof showing a made-up PC that is behind by two months](https://raw.githubusercontent.com/Brutus1066/patchproof/main/docs/screenshot.png)
