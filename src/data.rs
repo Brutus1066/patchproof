@@ -64,6 +64,9 @@ pub struct Kev {
     pub released: String,
     /// Only the CVEs that are also in this data.
     pub cves: Vec<String>,
+    /// Those that CISA knows ransomware uses (missing in files from before 1.0.0).
+    #[serde(default)]
+    pub ransomware: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,12 +122,15 @@ impl Data {
     pub fn load(path: &Path) -> Result<Data, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-        let data: Data = serde_json::from_str(&text).map_err(|e| {
+        let bad = |e| {
             format!(
                 "{} is damaged or not PatchProof data ({e}); run `patchproof update`",
                 path.display()
             )
-        })?;
+        };
+        let mut v: Value = serde_json::from_str(&text).map_err(bad)?;
+        crate::clean_json(&mut v);
+        let data: Data = serde_json::from_value(v).map_err(bad)?;
         if data.schema != DATA_SCHEMA {
             return Err(format!(
                 "{} was saved by another PatchProof version; run `patchproof update`",
@@ -140,11 +146,15 @@ impl Data {
             std::fs::create_dir_all(dir)
                 .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
         }
-        let tmp = path.with_extension("json.part");
+        // two runs at once must not write into each other's file
+        let tmp = path.with_extension(format!("{}.part", std::process::id()));
         let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
         std::fs::write(&tmp, text)
             .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("could not write {}: {e}", path.display()))
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("could not write {}: {e}", path.display())
+        })
     }
 
     /// How old the data is, in whole days. `None` if the time cannot be read.
@@ -160,6 +170,16 @@ fn text(v: &Value, key: &str) -> Option<String> {
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
+}
+
+/// "2020-Jan" from a date: rows from before mid-2020 have no month of their own.
+fn month_of(released: &str) -> Option<String> {
+    let day: jiff::civil::Date = released.get(..10)?.parse().ok()?;
+    const NAMES: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let name = NAMES[usize::try_from(day.month()).ok()? - 1];
+    Some(format!("{}-{name}", day.year()))
 }
 
 /// Turns one row of the API's answer into a [`Row`]. `None` if it has no CVE or month.
@@ -192,7 +212,7 @@ pub fn parse_row(v: &Value) -> Option<(String, Row)> {
         product,
         Row {
             cve: text(v, "cveNumber")?,
-            month: text(v, "releaseNumber")?,
+            month: text(v, "releaseNumber").or_else(|| month_of(&released))?,
             released: released.get(..10).unwrap_or(&released).to_string(),
             severity: text(v, "severity"),
             impact: text(v, "impact"),
@@ -206,8 +226,8 @@ pub fn parse_row(v: &Value) -> Option<(String, Row)> {
     ))
 }
 
-/// The API filter for one computer's product since a date.
-pub fn filter(facts: &Facts, since: &str) -> String {
+/// The API filter for one computer's product.
+fn product_filter(facts: &Facts) -> String {
     let kind = match facts.kind {
         Kind::Client => "startswith(product,'Windows 1')".to_string(),
         Kind::Server => {
@@ -216,10 +236,43 @@ pub fn filter(facts: &Facts, since: &str) -> String {
         Kind::ServerCore => "endswith(product,'(Server Core installation)')".to_string(),
     };
     format!(
-        "baseProductVersion eq '{}' and architecture eq '{}' and {kind} and releaseDate ge {since}T00:00:00Z",
+        "baseProductVersion eq '{}' and architecture eq '{}' and {kind}",
         facts.build.base(),
         facts.arch.msrc()
     )
+}
+
+/// The API filter for one computer's product since a date.
+pub fn filter(facts: &Facts, since: &str) -> String {
+    format!(
+        "{} and releaseDate ge {since}T00:00:00Z",
+        product_filter(facts)
+    )
+}
+
+/// The products of some rows, each once, in the order they come.
+fn products(rows: &[(String, Row)]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for (p, _) in rows {
+        if !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+/// A product's name without the differences in spaces and capitals between years.
+fn plain_name(product: &str) -> String {
+    let words: Vec<&str> = product.split_whitespace().collect();
+    words.join(" ").to_lowercase()
+}
+
+/// A CVE number in its usual form, or `None` if it is not one.
+pub fn cve_number(s: &str) -> Option<String> {
+    let s = s.trim().to_ascii_uppercase();
+    let (year, n) = s.strip_prefix("CVE-")?.split_once('-')?;
+    let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    (year.len() == 4 && digits(year) && (4..=12).contains(&n.len()) && digits(n)).then_some(s)
 }
 
 /// Today's date in UTC.
@@ -274,47 +327,69 @@ impl Fetcher {
         }
     }
 
+    /// One more try after a second when a service is busy or does not answer.
     fn get_json(&self, url: &str, query: &[(&str, &str)], limit: u64) -> Result<Value, String> {
+        match self.try_json(url, query, limit) {
+            Err((_, true)) => {
+                std::thread::sleep(Duration::from_secs(1));
+                self.try_json(url, query, limit).map_err(|(e, _)| e)
+            }
+            other => other.map_err(|(e, _)| e),
+        }
+    }
+
+    /// An error comes with whether another try may help.
+    fn try_json(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        limit: u64,
+    ) -> Result<Value, (String, bool)> {
         let mut req = self.agent.get(url).header("Accept", "application/json");
         for (k, v) in query {
             req = req.query(*k, *v);
         }
         let host = url.split('/').nth(2).unwrap_or(url);
         let resp = req.call().map_err(|e| match e {
-            ureq::Error::Timeout(_) => format!("{host} did not answer in time"),
-            ureq::Error::HostNotFound => format!("could not find {host}: is this computer online?"),
-            other => format!("could not reach {host}: {other}"),
+            ureq::Error::Timeout(_) => (format!("{host} did not answer in time"), false),
+            ureq::Error::HostNotFound => (
+                format!("could not find {host}: is this computer online?"),
+                false,
+            ),
+            other => (format!("could not reach {host}: {other}"), true),
         })?;
         let status = resp.status().as_u16();
         if status != 200 {
-            return Err(format!("{host} answered HTTP {status}"));
+            return Err((
+                format!("{host} answered HTTP {status}"),
+                status == 429 || status >= 500,
+            ));
         }
         let mut body = Vec::new();
         resp.into_body()
             .into_reader()
             .take(limit + 1)
             .read_to_end(&mut body)
-            .map_err(|e| format!("the answer from {host} was cut off: {e}"))?;
+            .map_err(|e| (format!("the answer from {host} was cut off: {e}"), true))?;
         if body.len() as u64 > limit {
-            return Err(format!(
-                "the answer from {host} is larger than {} MB",
-                limit >> 20
+            return Err((
+                format!("the answer from {host} is larger than {} MB", limit >> 20),
+                false,
             ));
         }
-        serde_json::from_slice(&body).map_err(|_| format!("{host} did not answer with JSON"))
+        let mut v = serde_json::from_slice(&body)
+            .map_err(|_| (format!("{host} did not answer with JSON"), false))?;
+        crate::clean_json(&mut v);
+        Ok(v)
     }
 
-    /// Downloads every row for this computer's product since `since`, page by page.
-    /// `progress` gets the rows received so far and the total Microsoft reports.
-    pub fn fetch(
+    /// Downloads every row that matches `filter`, page by page, each with its product.
+    fn rows(
         &self,
-        facts: &Facts,
-        since: &str,
+        filter: &str,
         mut progress: impl FnMut(usize, u64),
-    ) -> Result<Data, String> {
-        let filter = filter(facts, since);
-        let mut rows: Vec<Row> = Vec::new();
-        let mut products: Vec<String> = Vec::new();
+    ) -> Result<Vec<(String, Row)>, String> {
+        let mut rows: Vec<(String, Row)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         let mut total = None;
         for page in 0..MAX_PAGES {
@@ -323,7 +398,7 @@ impl Fetcher {
             let doc = self.get_json(
                 &self.msrc_url,
                 &[
-                    ("$filter", &filter),
+                    ("$filter", filter),
                     ("$orderby", "id"),
                     ("$count", "true"),
                     ("$top", &top),
@@ -344,10 +419,7 @@ impl Fetcher {
                     continue;
                 };
                 if seen.insert((product.clone(), row.cve.clone(), row.month.clone())) {
-                    if !products.contains(&product) {
-                        products.push(product);
-                    }
-                    rows.push(row);
+                    rows.push((product, row));
                 }
             }
             progress(rows.len(), total.unwrap_or(0));
@@ -370,6 +442,51 @@ impl Fetcher {
                 rows.len()
             ));
         }
+        Ok(rows)
+    }
+
+    /// Adds what Microsoft lists about one CVE for this computer's product, however old.
+    /// Returns the products it is listed for when this one is not among them.
+    pub fn add_cve(
+        &self,
+        facts: &Facts,
+        cve: &str,
+        data: &mut Data,
+    ) -> Result<Option<Vec<String>>, String> {
+        let filter = format!("{} and cveNumber eq '{cve}'", product_filter(facts));
+        let mut rows = self.rows(&filter, |_, _| {})?;
+        if rows.is_empty() {
+            // Rows from before 2021 do not say which build they are for: go by the name.
+            let all = self.rows(&format!("cveNumber eq '{cve}'"), |_, _| {})?;
+            let ours = data.products.first().map(|p| plain_name(p));
+            let listed = products(&all);
+            rows = all;
+            rows.retain(|(p, _)| Some(plain_name(p)) == ours);
+            if rows.is_empty() {
+                return Ok(Some(listed));
+            }
+            for (p, _) in &mut rows {
+                p.clone_from(&data.products[0]);
+            }
+        }
+        for p in products(&rows) {
+            if !data.products.contains(&p) {
+                data.products.push(p);
+            }
+        }
+        data.rows.extend(rows.into_iter().map(|(_, r)| r));
+        Ok(None)
+    }
+
+    /// Downloads every row for this computer's product since `since`.
+    /// `progress` gets the rows received so far and the total Microsoft reports.
+    pub fn fetch(
+        &self,
+        facts: &Facts,
+        since: &str,
+        progress: impl FnMut(usize, u64),
+    ) -> Result<Data, String> {
+        let rows = self.rows(&filter(facts, since), progress)?;
         Ok(Data {
             schema: DATA_SCHEMA,
             source: self.msrc_url.clone(),
@@ -378,8 +495,8 @@ impl Fetcher {
             base: facts.build.base(),
             arch: facts.arch.msrc().to_string(),
             kind: facts.kind,
-            products,
-            rows,
+            products: products(&rows),
+            rows: rows.into_iter().map(|(_, r)| r).collect(),
             kev: None,
             lifecycle: None,
         })
@@ -426,17 +543,25 @@ impl Fetcher {
             .ok_or("CISA's list has no vulnerabilities")?;
         let ours: std::collections::HashSet<&str> =
             data.rows.iter().map(|r| r.cve.as_str()).collect();
-        let mut cves: Vec<String> = list
-            .iter()
-            .filter_map(|v| text(v, "cveID"))
-            .filter(|c| ours.contains(c.as_str()))
-            .collect();
-        cves.sort();
-        cves.dedup();
+        let pick = |ransomware_only: bool| {
+            let mut cves: Vec<String> = list
+                .iter()
+                .filter(|v| {
+                    !ransomware_only
+                        || text(v, "knownRansomwareCampaignUse").as_deref() == Some("Known")
+                })
+                .filter_map(|v| text(v, "cveID"))
+                .filter(|c| ours.contains(c.as_str()))
+                .collect();
+            cves.sort();
+            cves.dedup();
+            cves
+        };
         Ok(Kev {
             version: text(&doc, "catalogVersion").unwrap_or_default(),
             released: text(&doc, "dateReleased").unwrap_or_default(),
-            cves,
+            cves: pick(false),
+            ransomware: pick(true),
         })
     }
 }
@@ -473,6 +598,34 @@ mod tests {
         assert_eq!(row.fixes[0].supersedes.as_deref(), Some("5132061"));
         assert!(row.action);
         assert!(parse_row(&json!({"product": "x", "releaseNumber": "2026-Dec"})).is_none());
+
+        // a row from January 2020 has no month and no build
+        let old = json!({"product": "Windows Server 2019", "cveNumber": "CVE-2020-0601",
+                         "releaseDate": "2020-01-14T08:00:00Z", "kbArticles": [{"articleName": "4534273"}]});
+        let (_, row) = parse_row(&old).unwrap();
+        assert_eq!(
+            (row.month.as_str(), row.fixes[0].build.as_ref()),
+            ("2020-Jan", None)
+        );
+    }
+
+    #[test]
+    fn only_a_cve_number_reaches_microsoft() {
+        assert_eq!(
+            cve_number(" cve-2026-145712 ").as_deref(),
+            Some("CVE-2026-145712")
+        );
+        for bad in [
+            "",
+            "CVE-2026",
+            "CVE-26-1234",
+            "CVE-2026-12",
+            "CVE-2026-1234' or 1 eq 1",
+            "2026-1234",
+            "CVE-2026-12é4",
+        ] {
+            assert_eq!(cve_number(bad), None, "{bad}");
+        }
     }
 
     #[test]

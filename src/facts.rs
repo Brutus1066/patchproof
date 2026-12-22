@@ -2,10 +2,14 @@
 //! whether a restart is pending. Collected read-only from the registry on Windows, or
 //! loaded from a JSON file saved on another computer with `patchproof facts --json`.
 
+use crate::holds::Updates;
 use crate::version::Build;
 use serde::{Deserialize, Serialize};
 
 pub const FACTS_SCHEMA: u32 = 1;
+
+/// Collects the same facts in PowerShell, for computers without PatchProof.
+pub const COLLECT_SCRIPT: &str = include_str!("collect.ps1");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -100,6 +104,9 @@ pub struct Facts {
     pub arch: Arch,
     pub build: Build,
     pub reboot: Reboot,
+    /// Settings that keep updates away. Missing in files from before 1.0.0.
+    #[serde(default)]
+    pub updates: Option<Updates>,
     /// When the facts were collected (RFC 3339).
     pub collected_at: String,
 }
@@ -147,8 +154,10 @@ impl Facts {
     }
 
     pub fn from_json(text: &str) -> Result<Facts, String> {
-        let f: Facts =
-            serde_json::from_str(text).map_err(|e| format!("not a PatchProof facts file: {e}"))?;
+        let bad = |e| format!("not a PatchProof facts file: {e}");
+        let mut v: serde_json::Value = serde_json::from_str(text).map_err(bad)?;
+        crate::clean_json(&mut v);
+        let f: Facts = serde_json::from_value(v).map_err(bad)?;
         if f.schema != FACTS_SCHEMA {
             return Err(format!(
                 "facts file schema {} is not supported (this PatchProof reads {FACTS_SCHEMA})",
@@ -187,6 +196,7 @@ mod tests {
             arch: Arch::X64,
             build: Build([10, 0, 26100, 9711]),
             reboot: Reboot::default(),
+            updates: None,
             collected_at: "2026-12-12T10:00:00Z".into(),
         }
     }
@@ -228,6 +238,17 @@ mod tests {
         );
         assert!(Facts::from_json("{}").is_err());
         assert!(Facts::from_json(&text.replace("10.0.26100.9711", "Patch 9")).is_err());
+    }
+
+    #[test]
+    fn text_in_a_facts_file_cannot_steer_the_terminal() {
+        let mut f = sample();
+        f.edition = Some("Pro\u{1b}[2J\u{202e}x".into());
+        let back = Facts::from_json(&serde_json::to_string(&f).unwrap()).unwrap();
+        assert_eq!(back.edition.as_deref(), Some("Pro [2J x"));
+        let text = serde_json::to_string(&sample()).unwrap();
+        let e = Facts::from_json(&text.replace("10.0.26100.9711", "\\u001b[2J")).unwrap_err();
+        assert!(!e.contains('\u{1b}'), "{e:?}");
     }
 
     #[test]

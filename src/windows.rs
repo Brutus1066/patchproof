@@ -3,6 +3,7 @@
 //! values. Nothing is written.
 
 use crate::facts::{Arch, FACTS_SCHEMA, Facts, Kind, Reboot};
+use crate::holds::Updates;
 use crate::version::Build;
 use std::ptr;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
@@ -17,6 +18,12 @@ const SERVICING_REBOOT: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending";
 const UPDATE_REBOOT: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired";
+const PAUSE: &str = r"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings";
+const POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+const POLICY_AU: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
+/// The same policies when they come from device management (MDM, Intune).
+const MDM: &str = r"SOFTWARE\Microsoft\PolicyManager\current\device\Update";
+const UPDATE_SERVICE: &str = r"SYSTEM\CurrentControlSet\Services\wuauserv";
 const SESSION_MANAGER: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
 
 fn wide(s: &str) -> Vec<u16> {
@@ -174,6 +181,40 @@ fn file_renames() -> Option<bool> {
     }
 }
 
+fn number_at(path: &str, name: &str) -> Option<u32> {
+    match open(path) {
+        Open::Yes(k) => number(&k, name),
+        _ => None,
+    }
+}
+
+fn text_at(path: &str, name: &str) -> Option<String> {
+    match open(path) {
+        Open::Yes(k) => text(&k, name),
+        _ => None,
+    }
+}
+
+/// The settings that keep updates away. collect.ps1 reads the same ones.
+fn updates() -> Updates {
+    Updates {
+        paused_until: text_at(PAUSE, "PauseUpdatesExpiryTime"),
+        service_disabled: number_at(UPDATE_SERVICE, "Start").map(|n| n == 4),
+        automatic_off: number_at(POLICY_AU, "NoAutoUpdate") == Some(1)
+            || number_at(MDM, "AllowAutoUpdate") == Some(5),
+        own_server: number_at(POLICY_AU, "UseWUServer") == Some(1)
+            && text_at(POLICY, "WUServer").is_some(),
+        delay_days: number_at(POLICY, "DeferQualityUpdates")
+            .filter(|n| *n == 1)
+            .and_then(|_| number_at(POLICY, "DeferQualityUpdatesPeriodInDays"))
+            .or_else(|| number_at(MDM, "DeferQualityUpdatesPeriodInDays"))
+            .filter(|n| *n > 0),
+        held_at: number_at(POLICY, "TargetReleaseVersion")
+            .filter(|n| *n == 1)
+            .and_then(|_| text_at(POLICY, "TargetReleaseVersionInfo")),
+    }
+}
+
 pub fn collect() -> Result<Facts, String> {
     let key = match open(CURRENT_VERSION) {
         Open::Yes(k) => k,
@@ -218,6 +259,7 @@ pub fn collect() -> Result<Facts, String> {
             windows_update: exists(UPDATE_REBOOT),
             file_renames: file_renames(),
         },
+        updates: Some(updates()),
         collected_at: jiff::Timestamp::now().to_string(),
     })
 }

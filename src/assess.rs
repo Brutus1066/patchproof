@@ -14,8 +14,10 @@
 
 use crate::data::{Data, Fix, Row};
 use crate::facts::Facts;
+use crate::holds::Hold;
 use crate::lifecycle::{self, Support};
 use crate::version::Build;
+use kindware_core::exit;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -30,11 +32,12 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    pub fn exit_code(self) -> i32 {
+    /// The Kindware exit-code contract: 1 is a finding, 2 is "could not check".
+    pub fn exit_code(self) -> u8 {
         match self {
-            Verdict::UpToDate => 0,
-            Verdict::Behind => 2,
-            Verdict::Unknown => 3,
+            Verdict::UpToDate => exit::CLEAN,
+            Verdict::Behind => exit::FINDINGS,
+            Verdict::Unknown => exit::COULD_NOT_RUN,
         }
     }
 }
@@ -59,6 +62,8 @@ pub struct Missing {
     pub fixed_in: Build,
     pub kb: String,
     pub exploited: bool,
+    /// CISA knows ransomware uses it.
+    pub ransomware: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -76,6 +81,7 @@ pub struct Counts {
     pub missing: usize,
     pub critical: usize,
     pub exploited: usize,
+    pub ransomware: usize,
     /// Listed with updates, but none with a build number for this Windows version.
     pub unchecked: usize,
     /// Advisories and fixes made on Microsoft's side: nothing to install.
@@ -96,6 +102,11 @@ pub struct Assessment {
     pub counts: Counts,
     /// Newest month first.
     pub months: Vec<Month>,
+    /// The day the oldest missing fix came out, and how many days ago that is.
+    pub gap_since: Option<String>,
+    pub gap_days: Option<i64>,
+    /// Settings that keep updates away from this computer.
+    pub holds: Vec<Hold>,
     pub unchecked: Vec<String>,
     pub data_since: String,
     pub data_fetched: String,
@@ -171,19 +182,26 @@ fn hotpatch_chain(data: &Data, build: &Build) -> Option<Chain> {
     }
     let own: HashSet<&str> = kind
         .iter()
-        .filter(|(kb, hot)| **hot && !kb.is_empty() && builds[*kb].contains(build))
+        .filter(|(kb, hot)| **hot && builds[*kb].contains(build))
         .map(|(kb, _)| *kb)
         .collect();
     if own.is_empty() {
         return None;
     }
     let mut chain = Chain {
-        kbs: own.iter().map(|k| k.to_string()).collect(),
+        kbs: own
+            .iter()
+            .filter(|k| !k.is_empty())
+            .map(|k| k.to_string())
+            .collect(),
         baseline: None,
     };
     let [mut cur] = own.into_iter().collect::<Vec<_>>()[..] else {
         return Some(chain); // two hotpatch KBs with this build: the baseline stays unknown
     };
+    if cur.is_empty() {
+        return Some(chain); // a hotpatch without a KB number cannot be followed
+    }
     for _ in 0..36 {
         let next: Vec<&str> = supersedes.get(cur).into_iter().flatten().copied().collect();
         let [next] = next[..] else { break };
@@ -253,7 +271,7 @@ fn has_fix(
         (false, None) => Some(true),
         (false, Some(c)) => c.baseline.map(|base| b <= base),
         (true, None) => Some(later_normal(build)),
-        (true, Some(c)) if c.kbs.contains(&fix.kb) => Some(true),
+        (true, Some(c)) if b == build || c.kbs.contains(&fix.kb) => Some(true),
         (true, Some(c)) => match c.baseline {
             Some(base) if later_normal(base) => Some(true),
             Some(_) => Some(false),
@@ -261,6 +279,191 @@ fn has_fix(
             None => Some(false),
         },
     }
+}
+
+/// What a computer's build says about each CVE.
+struct Judge {
+    build: Build,
+    normal: Normal,
+    chain: Option<Chain>,
+}
+
+impl Judge {
+    fn new(data: &Data, build: Build) -> Judge {
+        Judge {
+            build,
+            normal: normal_updates(data, &build),
+            chain: hotpatch_chain(data, &build),
+        }
+    }
+
+    /// Every row of a CVE is judged and the worst answer counts; among missing ones, the
+    /// newest row. `rows` is not empty.
+    fn worst<'a>(&self, rows: &[&'a Row]) -> (&'a Row, State) {
+        let mut judged: Vec<(&Row, State)> = rows
+            .iter()
+            .map(|r| (*r, judge(r, &self.build, &self.normal, self.chain.as_ref())))
+            .collect();
+        judged.sort_by(|(ra, sa), (rb, sb)| {
+            sb.rank()
+                .cmp(&sa.rank())
+                .then(rb.released.cmp(&ra.released))
+        });
+        judged.swap_remove(0)
+    }
+
+    /// What is known about a CVE that cannot be checked.
+    fn why_unchecked(&self, row: &Row) -> String {
+        if fixes_here(row, &self.build).next().is_some() {
+            return "The hotpatches on this computer cannot be followed back to their normal update".into();
+        }
+        let kbs: Vec<String> = row
+            .fixes
+            .iter()
+            .filter(|f| !f.kb.is_empty())
+            .map(|f| format!("KB{}", f.kb))
+            .collect();
+        if kbs.is_empty() {
+            return "Microsoft lists no update for it".into();
+        }
+        let mut s = format!(
+            "Microsoft lists {} for it without a build number, as for most updates before mid-2021",
+            kbs.join(" and ")
+        );
+        let has = match &self.chain {
+            Some(c) => c.baseline,
+            None => Some(self.build),
+        };
+        let later = !row.released.is_empty()
+            && self
+                .normal
+                .iter()
+                .any(|(day, b)| *day > row.released && has.is_some_and(|has| *b <= has));
+        if later {
+            s.push_str(". This computer has a later monthly update. Those include all earlier ones, so it is very likely fixed, unless that update was a separate one");
+        }
+        s
+    }
+}
+
+/// The one product the data is for, or why it cannot be used for this computer.
+fn product(facts: &Facts, data: &Data) -> Result<String, String> {
+    let build = facts.build;
+    if data.base != build.base() || data.arch != facts.arch.msrc() || data.kind != facts.kind {
+        return Err(format!(
+            "the saved data is for {} {} {:?}, not this computer; run `patchproof update`",
+            data.base, data.arch, data.kind
+        ));
+    }
+    match data.products.as_slice() {
+        [] => Err(format!(
+            "Microsoft lists no security updates for Windows {} ({}) since {}: it may be out of support, \
+             or too new to be listed",
+            build.base(),
+            facts.arch.label(),
+            data.since
+        )),
+        [one] => Ok(one.clone()),
+        many => Err(format!(
+            "this computer matches more than one product ({}); PatchProof will not guess",
+            many.join("; ")
+        )),
+    }
+}
+
+/// Whether one CVE is fixed on a computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Answer {
+    Fixed,
+    Missing,
+    /// Fixed on Microsoft's side.
+    NothingToInstall,
+    /// Microsoft does not list this Windows version for it: not affected, or out of support
+    /// when it was found.
+    NotListed,
+    CannotTell,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CveAnswer {
+    pub cve: String,
+    pub answer: Answer,
+    /// More about an answer that is not simply yes or no.
+    pub reason: Option<String>,
+    pub severity: Option<String>,
+    pub score: Option<String>,
+    pub impact: Option<String>,
+    pub released: Option<String>,
+    /// The update that fixes it, when it is missing.
+    pub kb: Option<String>,
+    pub fixed_in: Option<Build>,
+    /// `None` when CISA's list could not be loaded.
+    pub exploited: Option<bool>,
+    pub ransomware: Option<bool>,
+}
+
+impl CveAnswer {
+    pub fn cannot_tell(cve: &str, reason: String) -> CveAnswer {
+        CveAnswer::open(cve, Answer::CannotTell, reason)
+    }
+
+    pub fn open(cve: &str, answer: Answer, reason: String) -> CveAnswer {
+        CveAnswer {
+            cve: cve.into(),
+            answer,
+            reason: Some(reason),
+            severity: None,
+            score: None,
+            impact: None,
+            released: None,
+            kb: None,
+            fixed_in: None,
+            exploited: None,
+            ransomware: None,
+        }
+    }
+}
+
+/// Answers for one CVE. `None` if the data has nothing about it.
+pub fn check_cve(facts: &Facts, data: &Data, cve: &str) -> Option<CveAnswer> {
+    let rows: Vec<&Row> = data.rows.iter().filter(|r| r.cve == cve).collect();
+    if rows.is_empty() {
+        return None;
+    }
+    if let Err(reason) = product(facts, data) {
+        return Some(CveAnswer::cannot_tell(cve, reason));
+    }
+    let judge = Judge::new(data, facts.build);
+    let (row, state) = judge.worst(&rows);
+    let listed = |pick: fn(&crate::data::Kev) -> &Vec<String>| {
+        data.kev.as_ref().map(|k| pick(k).iter().any(|c| c == cve))
+    };
+    let mut a = CveAnswer {
+        answer: Answer::Fixed,
+        reason: None,
+        severity: row.severity.clone(),
+        score: row.score.clone(),
+        impact: row.impact.clone(),
+        released: Some(row.released.clone()).filter(|r| !r.is_empty()),
+        exploited: listed(|k| &k.cves),
+        ransomware: listed(|k| &k.ransomware),
+        ..CveAnswer::cannot_tell(cve, String::new())
+    };
+    match state {
+        State::Fixed => {}
+        State::NothingToInstall => a.answer = Answer::NothingToInstall,
+        State::Unchecked => {
+            a.answer = Answer::CannotTell;
+            a.reason = Some(judge.why_unchecked(row));
+        }
+        State::Missing(build, kb) => {
+            a.answer = Answer::Missing;
+            a.kb = Some(kb).filter(|k| !k.is_empty());
+            a.fixed_in = Some(build);
+        }
+    }
+    Some(a)
 }
 
 fn judge(row: &Row, build: &Build, normal: &Normal, chain: Option<&Chain>) -> State {
@@ -314,6 +517,24 @@ pub fn latest_patch_tuesday(now: jiff::Timestamp) -> jiff::Timestamp {
     patch_tuesday(prev.year(), prev.month())
 }
 
+/// Whole days from a date (YYYY-MM-DD) to `today`.
+fn days_since(date: &str, today: jiff::civil::Date) -> Option<i64> {
+    let d: jiff::civil::Date = date.parse().ok()?;
+    Some(i64::from(d.until(today).ok()?.get_days()))
+}
+
+/// Updates "released tomorrow", or data downloaded tomorrow, mean a clock that is wrong. A
+/// day is allowed for time zones.
+fn clock_is_behind(data: &Data, now: jiff::Timestamp) -> bool {
+    let tomorrow = now + jiff::SignedDuration::from_hours(24);
+    let day = crate::data::utc_date(tomorrow).to_string();
+    data.rows.iter().any(|r| r.released > day)
+        || data
+            .fetched_at
+            .parse::<jiff::Timestamp>()
+            .is_ok_and(|t| t > tomorrow)
+}
+
 fn month_order(month: &str, released: &str) -> (String, String) {
     (released.to_string(), month.to_string())
 }
@@ -329,6 +550,11 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
         .iter()
         .flat_map(|k| k.cves.iter().map(String::as_str))
         .collect();
+    let ransomware: std::collections::HashSet<&str> = data
+        .kev
+        .iter()
+        .flat_map(|k| k.ransomware.iter().map(String::as_str))
+        .collect();
 
     let mut a = Assessment {
         verdict: Verdict::Unknown,
@@ -340,6 +566,9 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
         latest: None,
         counts: Counts::default(),
         months: Vec::new(),
+        gap_since: None,
+        gap_days: None,
+        holds: Vec::new(),
         unchecked: Vec::new(),
         data_since: data.since.clone(),
         data_fetched: data.fetched_at.clone(),
@@ -355,30 +584,10 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
         support: lifecycle::support(data.lifecycle.as_ref(), facts, &today.to_string()),
     };
 
-    if data.base != build.base() || data.arch != facts.arch.msrc() || data.kind != facts.kind {
-        a.reasons.push(format!(
-            "the saved data is for {} {} {:?}, not this computer; run `patchproof update`",
-            data.base, data.arch, data.kind
-        ));
-        return a;
-    }
-    match data.products.as_slice() {
-        [] => {
-            a.reasons.push(format!(
-                "Microsoft lists no security updates for Windows {} ({}) since {}: it may be out of support, \
-                 or too new to be listed",
-                build.base(),
-                facts.arch.label(),
-                data.since
-            ));
-            return a;
-        }
-        [one] => a.product = Some(one.clone()),
-        many => {
-            a.reasons.push(format!(
-                "this computer matches more than one product ({}); PatchProof will not guess",
-                many.join("; ")
-            ));
+    match product(facts, data) {
+        Ok(p) => a.product = Some(p),
+        Err(reason) => {
+            a.reasons.push(reason);
             return a;
         }
     }
@@ -403,15 +612,9 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
         }
     }
 
-    let normal = normal_updates(data, &build);
-    let chain = if a.hotpatch {
-        hotpatch_chain(data, &build)
-    } else {
-        None
-    };
+    let judge = Judge::new(data, build);
     let mut no_hotpatch = 0usize;
     let mut months: Vec<Month> = Vec::new();
-    // Every row of a CVE is judged; the worst answer counts.
     let mut order: Vec<&str> = Vec::new();
     let mut by_cve: std::collections::HashMap<&str, Vec<&Row>> = std::collections::HashMap::new();
     for row in &data.rows {
@@ -422,17 +625,7 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
         rows.push(row);
     }
     for cve in order {
-        let mut judged: Vec<(&Row, State)> = by_cve[cve]
-            .iter()
-            .map(|r| (*r, judge(r, &build, &normal, chain.as_ref())))
-            .collect();
-        // worst first; among missing ones, the newest row
-        judged.sort_by(|(ra, sa), (rb, sb)| {
-            sb.rank()
-                .cmp(&sa.rank())
-                .then(rb.released.cmp(&ra.released))
-        });
-        let (row, state) = judged.swap_remove(0);
+        let (row, state) = judge.worst(&by_cve[cve]);
         a.counts.cves += 1;
         match state {
             State::Fixed => a.counts.fixed += 1,
@@ -446,6 +639,8 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
                 let exploited = kev.contains(row.cve.as_str());
                 a.counts.missing += 1;
                 a.counts.exploited += usize::from(exploited);
+                let used_by_ransomware = ransomware.contains(row.cve.as_str());
+                a.counts.ransomware += usize::from(used_by_ransomware);
                 a.counts.critical += usize::from(row.severity.as_deref() == Some("Critical"));
                 let m = Missing {
                     cve: row.cve.clone(),
@@ -455,6 +650,7 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
                     fixed_in,
                     kb,
                     exploited,
+                    ransomware: used_by_ransomware,
                 };
                 match months.iter_mut().find(|x| x.month == row.month) {
                     Some(x) => {
@@ -489,6 +685,12 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
             ))
         });
     }
+    a.gap_since = months
+        .iter()
+        .map(|m| m.released.clone())
+        .filter(|d| !d.is_empty())
+        .min();
+    a.gap_days = a.gap_since.as_deref().and_then(|d| days_since(d, today));
     a.months = months;
     a.unchecked.sort();
 
@@ -501,6 +703,10 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
         ));
     } else if a.counts.fixed == 0 {
         reasons.push("the data has no CVE with an update to compare against".into());
+    } else if clock_is_behind(data, now) {
+        reasons.push(
+            "this computer's clock is behind the dates in the data, so whether newer updates exist cannot be told; set the clock".into(),
+        );
     } else if let Some(pt) = data
         .fetched_at
         .parse::<jiff::Timestamp>()
@@ -561,6 +767,43 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
             "whether Microsoft still supports this Windows version is unknown: {reason}"
         )),
     }
+    let newest = a.latest.as_ref().map(|l| (format!("KB{}", l.kb), l));
+    a.holds = facts
+        .updates
+        .iter()
+        .flat_map(|u| {
+            u.holds(
+                now,
+                newest
+                    .as_ref()
+                    .map(|(kb, l)| (kb.as_str(), l.released.as_str())),
+            )
+        })
+        .collect();
+    if a.verdict != Verdict::Behind {
+        a.holds.retain(|h| h.stops_all);
+        notes.extend(a.holds.iter().map(|h| {
+            format!(
+                "{}: this computer will not get the next updates by itself",
+                h.reason
+            )
+        }));
+    }
+    if let (Support::Ended { .. }, Some(v)) = (
+        &a.support,
+        facts.updates.as_ref().and_then(|u| u.held_at.as_ref()),
+    ) {
+        notes.push(format!(
+            "a policy keeps this computer on Windows version {v}"
+        ));
+    }
+    if let Some(d) =
+        days_since(facts.collected_at.get(..10).unwrap_or(""), today).filter(|d| *d > 7)
+    {
+        notes.push(format!(
+            "the facts are {d} days old: this is how the computer was then"
+        ));
+    }
     if a.verdict == Verdict::Behind && a.counts.unchecked > 0 {
         notes.push(format!(
             "{} more CVE(s) could not be checked (no fix with a build number for this Windows version)",
@@ -594,7 +837,7 @@ pub fn assess(facts: &Facts, data: &Data, now: jiff::Timestamp) -> Assessment {
         Some(true) => notes.push(
             "a restart is pending: updates already installed may finish only after it, so restart and check again".into(),
         ),
-        None => notes.push("whether a restart is pending could not be read".into()),
+        None => notes.push("whether a restart is pending is not known".into()),
         Some(false) => {}
     }
     a.reasons.extend(reasons);
@@ -623,6 +866,7 @@ mod tests {
                 windows_update: Some(false),
                 file_renames: Some(false),
             },
+            updates: None,
             collected_at: "2026-12-12T10:00:00Z".into(),
         }
     }
@@ -691,6 +935,7 @@ mod tests {
                 version: "2026.12.11".into(),
                 released: "2026-12-11T20:18:40Z".into(),
                 cves: vec!["CVE-3".into()],
+                ransomware: vec!["CVE-3".into()],
             }),
             lifecycle: Some(Lifecycle {
                 source: "test".into(),
@@ -1026,6 +1271,29 @@ mod tests {
     }
 
     #[test]
+    fn a_hotpatch_without_a_kb_number_is_not_taken_for_a_normal_update() {
+        let mut d = data();
+        d.rows = vec![
+            row(
+                "CVE-1",
+                "2026-Nov",
+                "2026-11-10",
+                "Important",
+                vec![fix("", "Security Hotpatch Update", "10.0.26100.9911")],
+            ),
+            row(
+                "CVE-2",
+                "2026-Nov",
+                "2026-11-10",
+                "Important",
+                vec![fix("5132000", "Security Update", "10.0.26100.9900")],
+            ),
+        ];
+        let a = assess(&facts(9911), &d, now());
+        assert_eq!(a.verdict, Verdict::Unknown, "{a:?}");
+    }
+
+    #[test]
     fn every_row_of_a_cve_counts_in_either_order() {
         let fixed_row = || {
             row(
@@ -1153,5 +1421,79 @@ mod tests {
         assert_eq!(a.verdict, Verdict::UpToDate);
         assert!(a.notes.iter().any(|n| n.contains("restart is pending")));
         assert!(a.notes.iter().any(|n| n.contains("CISA")));
+    }
+
+    #[test]
+    fn one_cve_gets_one_answer() {
+        let d = data();
+        let on = |ubr, cve| check_cve(&facts(ubr), &d, cve);
+        let a = on(9711, "CVE-3").unwrap();
+        assert_eq!(a.answer, Answer::Missing);
+        assert_eq!(a.kb.as_deref(), Some("5132061"));
+        assert_eq!((a.exploited, a.ransomware), (Some(true), Some(true)));
+        assert_eq!(on(9711, "CVE-1").unwrap().answer, Answer::Fixed);
+        assert_eq!(on(9974, "CVE-3").unwrap().answer, Answer::Fixed);
+        assert_eq!(on(9911, "CVE-3").unwrap().answer, Answer::Fixed, "hotpatch");
+        assert!(on(9974, "CVE-9").is_none());
+
+        // the worst row counts here too
+        let mut two = data();
+        let mut r = two.rows[1].clone();
+        r.fixes = vec![fix("5135566", "Security Update", "10.0.26100.10248")];
+        two.rows.push(r);
+        let a = check_cve(&facts(9974), &two, "CVE-2").unwrap();
+        assert_eq!(
+            (a.answer, a.kb.as_deref()),
+            (Answer::Missing, Some("5135566"))
+        );
+
+        let mut other = data();
+        other.arch = "ARM".into();
+        assert_eq!(
+            check_cve(&facts(9974), &other, "CVE-1").unwrap().answer,
+            Answer::CannotTell
+        );
+    }
+
+    #[test]
+    fn the_gap_is_as_old_as_the_oldest_missing_fix() {
+        let a = assess(&facts(9000), &data(), now());
+        assert_eq!(a.gap_since.as_deref(), Some("2026-10-13"));
+        assert_eq!(a.gap_days, Some(60));
+        assert_eq!(a.counts.ransomware, 1);
+        let a = assess(&facts(9974), &data(), now());
+        assert_eq!((a.gap_since, a.gap_days), (None, None));
+    }
+
+    #[test]
+    fn a_pause_explains_a_gap_and_warns_without_one() {
+        let mut f = facts(9711);
+        f.updates = Some(crate::holds::Updates {
+            paused_until: Some("2027-01-05T10:00:00Z".into()),
+            own_server: true,
+            ..Default::default()
+        });
+        assert_eq!(assess(&f, &data(), now()).holds.len(), 2);
+        f.build = Build([10, 0, 26100, 9974]);
+        let a = assess(&f, &data(), now());
+        assert_eq!(a.verdict, Verdict::UpToDate);
+        assert_eq!(a.holds.len(), 1, "an update server alone stops nothing");
+        assert!(
+            a.notes
+                .iter()
+                .any(|n| n.contains("paused in Settings until 2027-01-05"))
+        );
+    }
+
+    #[test]
+    fn a_clock_that_is_behind_cannot_prove_up_to_date() {
+        let early = "2026-10-20T12:00:00Z".parse().unwrap();
+        let mut d = data();
+        d.fetched_at = "2026-10-20T11:00:00Z".into();
+        let a = assess(&facts(9974), &d, early);
+        assert_eq!(a.verdict, Verdict::Unknown);
+        assert!(a.reasons[0].contains("clock"), "{:?}", a.reasons);
+        // a gap is still a gap
+        assert_eq!(assess(&facts(9711), &d, early).verdict, Verdict::Behind);
     }
 }

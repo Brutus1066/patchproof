@@ -1,9 +1,13 @@
 //! The interactive menu: numbered choices, one line of input each. It needs no special
 //! terminal support, so it works the same in PowerShell, cmd and any Linux shell.
 
-use crate::{AuditArgs, UpdateArgs, audit, run_demo, show_facts, update};
+use crate::{
+    AuditArgs, CveArgs, FailOn, FleetArgs, UpdateArgs, audit, check_fleet, cve, run_demo,
+    show_facts, update,
+};
 use anstream::{print, println};
 use anstyle::{AnsiColor, Style};
+use patchproof::data::cve_number;
 use patchproof::facts;
 use patchproof::report;
 use std::io::{BufRead, Write};
@@ -20,11 +24,13 @@ const FACTS_FILE: &str = "patchproof-facts.json";
 enum Choice {
     Check,
     CheckAll,
+    Cve,
     Report,
     Refresh,
     Facts,
     Save,
     File,
+    Fleet,
     Demo,
 }
 
@@ -35,6 +41,7 @@ fn items() -> Vec<(Choice, &'static str)> {
         v.extend([
             (Choice::Check, "Check this computer"),
             (Choice::CheckAll, "Check and list every missing CVE"),
+            (Choice::Cve, "Is this computer safe from one CVE?"),
             (
                 Choice::Report,
                 "Check and save a report file to send or keep",
@@ -49,6 +56,10 @@ fn items() -> Vec<(Choice, &'static str)> {
     }
     v.extend([
         (Choice::File, "Check a saved facts file from a Windows PC"),
+        (
+            Choice::Fleet,
+            "Check a folder of facts files, several PCs at once",
+        ),
         (Choice::Demo, "Demo with a made-up computer (offline)"),
     ]);
     v
@@ -77,7 +88,7 @@ fn save_facts() -> Result<(), String> {
     Ok(())
 }
 
-pub fn run(base: AuditArgs) -> Result<i32, String> {
+pub fn run(base: AuditArgs) -> Result<u8, String> {
     let items = items();
     report::banner("read-only Windows update check");
     loop {
@@ -112,7 +123,41 @@ pub fn run(base: AuditArgs) -> Result<i32, String> {
                     Some(std::path::absolute(&name).unwrap_or_else(|_| PathBuf::from(name)));
                 audit(args).map(drop)
             }
-            Choice::Refresh => update(UpdateArgs { data: args.data }).map(drop),
+            Choice::Refresh => update(UpdateArgs {
+                target: args.target,
+                data: args.data,
+            })
+            .map(drop),
+            Choice::Cve => {
+                let Some(typed) = ask("CVE >") else { break };
+                match cve_number(&typed) {
+                    Some(number) => cve(&CveArgs {
+                        cves: vec![number],
+                        target: args.target,
+                        data: args.data,
+                        online: args.online,
+                        json: false,
+                    })
+                    .map(drop),
+                    None => Err("a CVE looks like CVE-2026-145712".into()),
+                }
+            }
+            Choice::Fleet => {
+                let Some(path) = ask("folder >") else { break };
+                let path = path.trim_matches('"');
+                if path.is_empty() {
+                    continue;
+                }
+                check_fleet(&FleetArgs {
+                    paths: vec![PathBuf::from(path)],
+                    data: args.data,
+                    online: args.online,
+                    json: false,
+                    fail_on: FailOn::Any,
+                    report: None,
+                })
+                .map(drop)
+            }
             Choice::Facts => show_facts(false).map(drop),
             Choice::Save => save_facts(),
             Choice::File => {
@@ -124,7 +169,7 @@ pub fn run(base: AuditArgs) -> Result<i32, String> {
                 if path.is_empty() {
                     continue;
                 }
-                args.data.facts = Some(PathBuf::from(path));
+                args.target.facts = Some(PathBuf::from(path));
                 audit(args).map(drop)
             }
             Choice::Demo => run_demo(false, false).map(drop),

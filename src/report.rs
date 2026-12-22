@@ -1,8 +1,9 @@
 //! Prints facts and assessments for people (colours when the terminal supports them;
 //! NO_COLOR and redirected output are respected by anstream) or as JSON.
 
-use crate::assess::{Assessment, Verdict};
+use crate::assess::{Answer, Assessment, CveAnswer, Verdict};
 use crate::facts::Facts;
+use crate::fleet::{Pc, State};
 use crate::lifecycle::Support;
 use anstream::{print, println};
 use anstyle::{AnsiColor, Style};
@@ -128,6 +129,30 @@ pub fn facts(f: &Facts) {
         label(k);
         println!("{v}");
     }
+    if let Some(u) = &f.updates {
+        let holds = u.holds(jiff::Timestamp::now(), None);
+        label("Updates");
+        if holds.is_empty() {
+            println!("no setting found that keeps them away");
+        }
+        for (i, h) in holds.iter().enumerate() {
+            if i > 0 {
+                label("");
+            }
+            println!("{}", h.reason);
+        }
+        if let Some(d) = u.delay_days {
+            label("");
+            println!(
+                "a policy delays monthly updates by {}",
+                plural(d as usize, "day")
+            );
+        }
+        if let Some(v) = &u.held_at {
+            label("");
+            println!("a policy keeps this computer on Windows version {v}");
+        }
+    }
     if f.is_windows_11()
         && f.product_name
             .as_deref()
@@ -222,6 +247,9 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
             if c.exploited > 0 {
                 extra.push(format!("{} known to be exploited", c.exploited));
             }
+            if c.ransomware > 0 {
+                extra.push(format!("{} used by ransomware", c.ransomware));
+            }
             let extra = if extra.is_empty() {
                 String::new()
             } else {
@@ -231,6 +259,9 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
                 "  {RED}[!!] BEHIND{RED:#}  missing the fixes for {}{extra}",
                 plural(c.missing, "CVE")
             );
+            if let Some(gap) = gap(a) {
+                println!("     {gap}");
+            }
         }
         Verdict::Unknown => {
             println!("  {YELLOW}[??] UNKNOWN{YELLOW:#}  PatchProof cannot prove the answer");
@@ -261,6 +292,10 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
                 );
                 label("");
                 println!("{DIM}It is cumulative: it includes every older fix below.{DIM:#}");
+                for (i, h) in a.holds.iter().enumerate() {
+                    label(if i == 0 { "Held back" } else { "" });
+                    println!("{YELLOW}{}{YELLOW:#}", h.reason);
+                }
                 println!();
             }
             _ => {
@@ -296,7 +331,9 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
                 "Important" => YELLOW,
                 _ => DIM,
             };
-            let kev = if x.exploited {
+            let kev = if x.ransomware {
+                format!(" {RED}RANSOMWARE{RED:#}")
+            } else if x.exploited {
                 format!(" {RED}EXPLOITED{RED:#}")
             } else {
                 String::new()
@@ -348,6 +385,199 @@ pub fn assessment(f: &Facts, a: &Assessment, all: bool, demo: bool) {
     println!();
 }
 
+/// How long the oldest missing fix has been out.
+fn gap(a: &Assessment) -> Option<String> {
+    let (since, days) = (a.gap_since.as_deref()?, a.gap_days?);
+    let days = usize::try_from(days).ok()?;
+    Some(format!(
+        "The oldest missing fix came out on {since}, {} ago.",
+        plural(days, "day")
+    ))
+}
+
+/// The answer for one or more CVEs.
+pub fn cves(f: &Facts, answers: &[CveAnswer]) {
+    println!();
+    label("Computer");
+    println!("{}", f.describe());
+    println!();
+    for a in answers {
+        let (style, mark, word) = match a.answer {
+            Answer::Fixed => (GREEN, "[OK]", "FIXED"),
+            Answer::Missing => (RED, "[!!]", "MISSING"),
+            Answer::NothingToInstall => (GREEN, "[OK]", "NOTHING TO INSTALL"),
+            Answer::NotListed => (YELLOW, "[--]", "NOT LISTED"),
+            Answer::CannotTell => (YELLOW, "[??]", "CANNOT TELL"),
+        };
+        println!("  {style}{mark} {word}{style:#}  {BOLD}{}{BOLD:#}", a.cve);
+        let facts: Vec<String> = [
+            a.severity.clone(),
+            a.score.as_ref().map(|s| format!("score {s}")),
+            a.impact.clone(),
+            a.released.as_ref().map(|d| format!("released {d}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !facts.is_empty() {
+            println!("       {}", facts.join(", "));
+        }
+        match (a.exploited, a.ransomware) {
+            (_, Some(true)) => {
+                println!("       {RED}Known to be exploited, also by ransomware (CISA){RED:#}")
+            }
+            (Some(true), _) => println!("       {RED}Known to be exploited (CISA){RED:#}"),
+            _ => {}
+        }
+        if let Some(b) = &a.fixed_in {
+            println!(
+                "       Install {BOLD}{}{BOLD:#} (build {b}) or any later monthly update with Windows Update.",
+                kb(a.kb.as_deref().unwrap_or(""))
+            );
+        }
+        if let Some(r) = &a.reason {
+            println!("       {r}.");
+        }
+        println!();
+    }
+}
+
+fn state_word(s: State) -> (&'static str, Style) {
+    match s {
+        State::Behind => ("BEHIND", RED),
+        State::Failed => ("NOT READ", YELLOW),
+        State::Unknown => ("UNKNOWN", YELLOW),
+        State::UpToDate => ("up to date", GREEN),
+    }
+}
+
+fn totals(pcs: &[Pc]) -> String {
+    let n = |s: State| pcs.iter().filter(|p| p.state == s).count();
+    let mut parts = Vec::new();
+    for (s, word) in [
+        (State::Behind, "behind"),
+        (State::Failed, "not read"),
+        (State::Unknown, "unknown"),
+        (State::UpToDate, "up to date"),
+    ] {
+        if n(s) > 0 {
+            parts.push(format!("{} {word}", n(s)));
+        }
+    }
+    format!("{}: {}", plural(pcs.len(), "computer"), parts.join(", "))
+}
+
+/// At most `max` characters, with dots where it was cut.
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max.saturating_sub(3)).collect();
+    t.push_str("...");
+    t
+}
+
+/// The table of several computers.
+pub fn fleet(pcs: &[Pc]) {
+    banner("several computers, from their facts files");
+    let width = pcs
+        .iter()
+        .map(|p| p.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(8, 28);
+    println!(
+        "  {DIM}{:<width$}  {:<10} {:>7} {:>8} {:>9} {:>8}  WINDOWS{DIM:#}",
+        "COMPUTER", "ANSWER", "MISSING", "CRITICAL", "EXPLOITED", "GAP"
+    );
+    for p in pcs {
+        let (word, style) = state_word(p.state);
+        let count = |n: usize| {
+            if n == 0 {
+                "-".to_string()
+            } else {
+                n.to_string()
+            }
+        };
+        println!(
+            "  {:<width$}  {style}{word:<10}{style:#} {:>7} {:>8} {:>9} {:>8}  {}",
+            cut(&p.name, width),
+            count(p.missing),
+            count(p.critical),
+            count(p.exploited),
+            p.gap_days.map_or("-".into(), |d| format!("{d} d")),
+            p.windows.as_deref().unwrap_or("-"),
+        );
+    }
+    println!();
+    for p in pcs {
+        let why: Vec<&String> = p
+            .reason
+            .iter()
+            .chain(p.holds.iter().filter(|_| p.state == State::Behind))
+            .collect();
+        for w in why {
+            println!("  {YELLOW}{}:{YELLOW:#} {w}", cut(&p.name, width));
+        }
+    }
+    if pcs
+        .iter()
+        .any(|p| p.reason.is_some() || !p.holds.is_empty())
+    {
+        println!();
+    }
+    println!("  {}.", totals(pcs));
+    println!();
+}
+
+pub fn fleet_markdown(pcs: &[Pc]) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    let _ = writeln!(s, "# PatchProof: {}\n", totals(pcs));
+    let _ = writeln!(
+        s,
+        "| Computer | Answer | Missing | Critical | Exploited | Oldest gap | Install | Windows | Facts read | Why |\n|---|---|---|---|---|---|---|---|---|---|"
+    );
+    for p in pcs {
+        let why: Vec<&str> = p
+            .reason
+            .iter()
+            .chain(&p.holds)
+            .map(String::as_str)
+            .collect();
+        let _ = writeln!(
+            s,
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            cell(&p.name),
+            state_word(p.state).0.to_lowercase(),
+            p.missing,
+            p.critical,
+            p.exploited,
+            p.gap_days
+                .and_then(|d| usize::try_from(d).ok())
+                .map(|d| plural(d, "day"))
+                .unwrap_or_default(),
+            p.install.as_deref().unwrap_or(""),
+            cell(p.windows.as_deref().unwrap_or("")),
+            cell(day(p.facts_collected.as_deref().unwrap_or(""))),
+            cell(&why.join("; ")),
+        );
+    }
+    s
+}
+
+/// Text from a facts file or a service, safe inside a Markdown table.
+fn cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '|' | '<' | '[' | '\\' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// One line about Microsoft's support for this Windows version.
 fn support_line(s: &Support, colour: bool) -> String {
     let (style, text) = match s {
@@ -394,11 +624,11 @@ pub fn markdown(f: &Facts, a: &Assessment) -> String {
     };
     let _ = writeln!(s, "# PatchProof report: {verdict}\n");
     let _ = writeln!(s, "| | |\n|---|---|");
-    let _ = writeln!(s, "| Computer | {} |", f.describe());
+    let _ = writeln!(s, "| Computer | {} |", cell(&f.describe()));
     let _ = writeln!(
         s,
         "| Edition | {} |",
-        f.edition.as_deref().unwrap_or("could not read")
+        cell(f.edition.as_deref().unwrap_or("could not read"))
     );
     let _ = writeln!(s, "| Build | {} |", a.build);
     let _ = writeln!(
@@ -407,7 +637,7 @@ pub fn markdown(f: &Facts, a: &Assessment) -> String {
         a.product.as_deref().unwrap_or("not matched")
     );
     let _ = writeln!(s, "| Support | {} |", support_line(&a.support, false));
-    let _ = writeln!(s, "| Facts collected | {} |", f.collected_at);
+    let _ = writeln!(s, "| Facts collected | {} |", cell(&f.collected_at));
     let _ = writeln!(
         s,
         "| Data | Microsoft Security Update Guide since {}, fetched {} |",
@@ -420,9 +650,19 @@ pub fn markdown(f: &Facts, a: &Assessment) -> String {
     let c = &a.counts;
     let _ = writeln!(
         s,
-        "Checked {} CVEs: {} fixed, {} missing ({} critical, {} known to be exploited), {} could not be checked, {} with nothing to install.\n",
-        c.cves, c.fixed, c.missing, c.critical, c.exploited, c.unchecked, c.nothing_to_install
+        "Checked {} CVEs: {} fixed, {} missing ({} critical, {} known to be exploited, {} used by ransomware), {} could not be checked, {} with nothing to install.\n",
+        c.cves,
+        c.fixed,
+        c.missing,
+        c.critical,
+        c.exploited,
+        c.ransomware,
+        c.unchecked,
+        c.nothing_to_install
     );
+    if let Some(g) = gap(a) {
+        let _ = writeln!(s, "{g}\n");
+    }
     for r in &a.reasons {
         let _ = writeln!(s, "- **Why unknown:** {r}");
     }
@@ -434,6 +674,9 @@ pub fn markdown(f: &Facts, a: &Assessment) -> String {
             l.build,
             l.month
         );
+        for h in &a.holds {
+            let _ = writeln!(s, "- **Held back:** {}", h.reason);
+        }
     }
     for m in &a.months {
         let _ = writeln!(
@@ -454,10 +697,14 @@ pub fn markdown(f: &Facts, a: &Assessment) -> String {
                 x.cve,
                 x.severity.as_deref().unwrap_or(""),
                 x.score.as_deref().unwrap_or(""),
-                x.impact.as_deref().unwrap_or(""),
+                cell(x.impact.as_deref().unwrap_or("")),
                 kb(&x.kb),
                 x.fixed_in,
-                if x.exploited { "yes" } else { "" }
+                match (x.exploited, x.ransomware) {
+                    (_, true) => "yes, by ransomware",
+                    (true, _) => "yes",
+                    _ => "",
+                }
             );
         }
     }
@@ -471,6 +718,19 @@ pub fn markdown(f: &Facts, a: &Assessment) -> String {
         }
     }
     s
+}
+
+/// JSON for commands whose answer is a list.
+pub fn json_list(what: &str, facts: Option<&Facts>, list: &impl Serialize) -> String {
+    let mut v = serde_json::json!({
+        "tool": "patchproof",
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    if let Some(f) = facts {
+        v["facts"] = serde_json::to_value(f).expect("facts serialize");
+    }
+    v[what] = serde_json::to_value(list).expect("the list serializes");
+    serde_json::to_string_pretty(&v).expect("JSON prints")
 }
 
 #[derive(Serialize)]

@@ -4,6 +4,7 @@
 
 use crate::data::{DATA_SCHEMA, Data, Fix, Kev, Row};
 use crate::facts::{Arch, Facts, Kind, Reboot};
+use crate::holds::Updates;
 use crate::lifecycle::{Lifecycle, Release};
 use crate::version::Build;
 
@@ -21,6 +22,11 @@ pub fn facts(now: jiff::Timestamp) -> Facts {
             windows_update: Some(true),
             file_renames: Some(true),
         },
+        updates: Some(Updates {
+            paused_until: Some((now + jiff::SignedDuration::from_hours(24 * 14)).to_string()),
+            service_disabled: Some(false),
+            ..Updates::default()
+        }),
         collected_at: now.to_string(),
     }
 }
@@ -82,6 +88,7 @@ pub fn data(now: jiff::Timestamp) -> Data {
             version: "demo".into(),
             released: now.to_string(),
             cves: vec!["DEMO-0004".into()],
+            ransomware: vec!["DEMO-0004".into()],
         }),
         lifecycle: Some(Lifecycle {
             source: "demo".into(),

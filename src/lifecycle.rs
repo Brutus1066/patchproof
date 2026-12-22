@@ -199,6 +199,7 @@ mod tests {
             arch: Arch::X64,
             build: Build([10, 0, build, 1]),
             reboot: Reboot::default(),
+            updates: None,
             collected_at: String::new(),
         }
     }

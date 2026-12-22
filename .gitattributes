@@ -1,2 +1,3 @@
 *.sh text eol=lf
 *.png binary
+src/collect.ps1 text eol=lf

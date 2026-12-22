@@ -252,10 +252,10 @@ fn up_to_date_report_and_exit_0() {
 }
 
 #[test]
-fn behind_lists_the_missing_cves_and_exit_2() {
+fn behind_lists_the_missing_cves_and_exit_1() {
     let (env, server) = (Env::new(), services(rows(10, 4)));
     let (code, v) = audit_json(&env, &server, &env.facts(9711), &[]);
-    assert_eq!(code, 2);
+    assert_eq!(code, 1);
     let a = &v["assessment"];
     assert_eq!(a["verdict"], "behind");
     assert_eq!(a["counts"]["missing"], 4);
@@ -272,7 +272,7 @@ fn behind_lists_the_missing_cves_and_exit_2() {
         &server,
         &["--facts", env.facts(9711).to_str().unwrap(), "--offline"],
     );
-    assert_eq!(code, 2);
+    assert_eq!(code, 1);
     assert!(
         out.contains("BEHIND")
             && out.contains("missing the fixes for 4 CVEs (1 critical, 1 known to be exploited)"),
@@ -320,7 +320,7 @@ fn a_short_download_is_refused_and_nothing_is_saved() {
         _ => kev(),
     });
     let (code, _, err) = env.run(&server, &["--facts", env.facts(9974).to_str().unwrap()]);
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(err.contains("reported 600 rows but sent 500"), "{err}");
     assert!(!env.data().exists() || std::fs::read_dir(env.data()).unwrap().next().is_none());
 }
@@ -331,7 +331,7 @@ fn server_errors_fall_back_to_saved_data() {
     let facts = env.facts(9974);
     let broken = serve(|_, _| (500, "oops".into()));
     let (code, _, err) = env.run(&broken, &["--facts", facts.to_str().unwrap()]);
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(err.contains("answered HTTP 500"), "{err}");
 
     let good = services(rows(10, 4));
@@ -358,7 +358,7 @@ fn not_json_is_an_error() {
     let env = Env::new();
     let server = serve(|_, _| (200, "<html>maintenance</html>".into()));
     let (code, _, err) = env.run(&server, &["--facts", env.facts(9974).to_str().unwrap()]);
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(err.contains("did not answer with JSON"), "{err}");
 }
 
@@ -367,7 +367,7 @@ fn offline_uses_saved_data_only() {
     let (env, server) = (Env::new(), services(rows(10, 4)));
     let facts = env.facts(9974);
     let (code, _, err) = env.run(&server, &["--facts", facts.to_str().unwrap(), "--offline"]);
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(err.contains("no saved data for this computer"), "{err}");
     assert!(server.log.lock().unwrap().is_empty());
 
@@ -413,7 +413,7 @@ fn stale_data_cannot_prove_up_to_date() {
     d["fetched_at"] = json!("2026-01-01T00:00:00Z");
     std::fs::write(&path, d.to_string()).unwrap();
     let (code, v) = audit_json(&env, &server, &facts, &["--offline"]);
-    assert_eq!(code, 3);
+    assert_eq!(code, 2);
     assert!(
         v["assessment"]["reasons"][0]
             .as_str()
@@ -423,7 +423,7 @@ fn stale_data_cannot_prove_up_to_date() {
     // behind is still proven
     assert_eq!(
         audit_json(&env, &server, &env.facts(9711), &["--offline"]).0,
-        2
+        1
     );
 }
 
@@ -436,7 +436,7 @@ fn damaged_saved_data_is_reported() {
         &server,
         &["--facts", env.facts(9974).to_str().unwrap(), "--offline"],
     );
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(err.contains("damaged or not PatchProof data"), "{err}");
 }
 
@@ -452,7 +452,7 @@ fn a_kev_failure_is_a_note_not_an_error() {
         }
     });
     let (code, v) = audit_json(&env, &server, &env.facts(9711), &[]);
-    assert_eq!(code, 2);
+    assert_eq!(code, 1);
     assert_eq!(v["assessment"]["counts"]["exploited"], 0);
     assert!(
         v["assessment"]["notes"]
@@ -467,7 +467,7 @@ fn a_kev_failure_is_a_note_not_an_error() {
 fn no_rows_for_the_product_is_unknown() {
     let (env, server) = (Env::new(), services(vec![]));
     let (code, v) = audit_json(&env, &server, &env.facts(9974), &[]);
-    assert_eq!(code, 3);
+    assert_eq!(code, 2);
     assert!(
         v["assessment"]["reasons"][0]
             .as_str()
@@ -494,10 +494,10 @@ fn facts_files_from_powershell_are_read() {
     let bad = env.dir.path().join("bad.json");
     std::fs::write(&bad, r#"{"schema": 1, "build": "Patch 9"}"#).unwrap();
     let (code, _, err) = env.run(&server, &["--facts", bad.to_str().unwrap()]);
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(err.contains("not a PatchProof facts file"), "{err}");
     let (code, _, err) = env.run(&server, &["--facts", "does-not-exist.json"]);
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(err.contains("could not read does-not-exist.json"), "{err}");
 }
 
@@ -506,13 +506,13 @@ fn demo_works_offline() {
     let server = serve(|_, _| panic!("the demo must not go online"));
     let env = Env::new();
     let (code, out, _) = env.run(&server, &["demo"]);
-    assert_eq!(code, 2);
+    assert_eq!(code, 1);
     assert!(
         out.contains("DEMO") && out.contains("BEHIND") && out.contains("DEMO-0004"),
         "{out}"
     );
     let (code, out, _) = env.run(&server, &["demo", "--json"]);
-    assert_eq!(code, 2);
+    assert_eq!(code, 1);
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["demo"], true);
     assert_eq!(v["assessment"]["counts"]["missing"], 7);
@@ -541,7 +541,7 @@ fn facts_of_this_computer_can_be_saved_and_checked() {
     let p = env.dir.path().join("me.json");
     std::fs::write(&p, out).unwrap();
     // the saved file is accepted (no rows from the stand-in: unknown)
-    assert_eq!(audit_json(&env, &server, &p, &[]).0, 3);
+    assert_eq!(audit_json(&env, &server, &p, &[]).0, 2);
 }
 
 /// Runs the menu with `input` typed into it.
@@ -648,7 +648,7 @@ fn an_edition_out_of_support_cannot_be_up_to_date() {
     )
     .unwrap();
     let (code, v) = audit_json(&env, &server, &p, &[]);
-    assert_eq!(code, 3);
+    assert_eq!(code, 2);
     let a = &v["assessment"];
     assert_eq!(a["support"]["state"], "ended");
     assert_eq!(a["support"]["ended"], "2026-10-13");
@@ -672,7 +672,7 @@ fn lifecycle_failure_is_a_note() {
         _ => (500, "down".into()),
     });
     let (code, out, err) = env.run(&server, &["--facts", env.facts(9974).to_str().unwrap()]);
-    assert_eq!(code, 3, "{out}{err}");
+    assert_eq!(code, 2, "{out}{err}");
     assert!(
         out.contains("an out-of-support version would also look like this"),
         "{out}"
@@ -700,16 +700,16 @@ fn fail_on_picks_what_counts() {
     let behind = env.facts(9711);
     let f = behind.to_str().unwrap();
     // 4 missing: CVE-2026-0 critical, CVE-2026-1 exploited
-    assert_eq!(env.run(&server, &["--facts", f, "--json"]).0, 2);
+    assert_eq!(env.run(&server, &["--facts", f, "--json"]).0, 1);
     assert_eq!(
         env.run(&server, &["--facts", f, "--json", "--fail-on", "critical"])
             .0,
-        2
+        1
     );
     assert_eq!(
         env.run(&server, &["--facts", f, "--json", "--fail-on", "exploited"])
             .0,
-        2
+        1
     );
 
     // no critical ones, but one exploited: exploited counts for "critical" too
@@ -727,7 +727,7 @@ fn fail_on_picks_what_counts() {
             ]
         )
         .0,
-        2
+        1
     );
 
     // neither critical nor exploited: only "any" fails
@@ -740,7 +740,7 @@ fn fail_on_picks_what_counts() {
     let env3 = Env::new();
     let f3 = env3.facts(9711);
     let f3 = f3.to_str().unwrap();
-    assert_eq!(env3.run(&none, &["--facts", f3, "--json"]).0, 2);
+    assert_eq!(env3.run(&none, &["--facts", f3, "--json"]).0, 1);
     assert_eq!(
         env3.run(&none, &["--facts", f3, "--json", "--fail-on", "critical"])
             .0,
@@ -772,7 +772,7 @@ fn reports_are_written() {
             md.to_str().unwrap(),
         ],
     );
-    assert_eq!(code, 2);
+    assert_eq!(code, 1);
     assert!(out.contains("Report saved to"), "{out}");
     let text = std::fs::read_to_string(&md).unwrap();
     assert!(text.starts_with("# PatchProof report: Behind"), "{text}");
@@ -794,7 +794,7 @@ fn reports_are_written() {
             ]
         )
         .0,
-        2
+        1
     );
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
     assert_eq!(v["assessment"]["counts"]["missing"], 4);
@@ -802,7 +802,7 @@ fn reports_are_written() {
         &server,
         &["--facts", f.to_str().unwrap(), "--report", "r.txt"],
     );
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(
         err.contains("--report needs a file ending in .md or .json"),
         "{err}"
@@ -824,7 +824,7 @@ fn an_answer_without_a_row_count_is_refused() {
         _ => kev(),
     });
     let (code, _, err) = env.run(&server, &["--facts", env.facts(9974).to_str().unwrap()]);
-    assert_eq!(code, 1);
+    assert_eq!(code, 2);
     assert!(err.contains("did not say how many rows"), "{err}");
     let log = server.log.lock().unwrap();
     assert!(
@@ -856,7 +856,7 @@ fn without_cisas_list_fail_on_cannot_rule_out_exploited() {
             ]
         )
         .0,
-        2
+        1
     );
     assert_eq!(
         env.run(
@@ -871,6 +871,306 @@ fn without_cisas_list_fail_on_cannot_rule_out_exploited() {
             ]
         )
         .0,
-        2
+        1
     );
+}
+
+fn typed(env: &Env, server: &Server, args: &[&str]) -> (i32, String, String) {
+    let mut all = args.to_vec();
+    all.extend(["--build", "26100.9711", "--edition", "enterprise"]);
+    env.run(server, &all)
+}
+
+#[test]
+fn a_typed_build_is_checked_like_a_facts_file() {
+    let (env, server) = (Env::new(), services(rows(10, 4)));
+    let (code, out, err) = typed(&env, &server, &["audit", "--json"]);
+    assert_eq!(code, 1, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["assessment"]["counts"]["missing"], 4);
+    assert_eq!(v["facts"]["build"], "10.0.26100.9711");
+    assert_eq!(v["assessment"]["support"]["state"], "supported");
+    for bad in [
+        &["--build", "26100.9711"][..],
+        &["--edition", "pro"],
+        &["--build", "26100", "--edition", "pro"],
+        &["--build", "1.1", "--edition", "pro", "--facts", "x.json"],
+    ] {
+        assert_eq!(env.run(&server, bad).0, 2, "{bad:?}");
+    }
+}
+
+/// The main list plus rows that only a question about their CVE brings up.
+fn services_with_old(all: Vec<Value>, old: Vec<Value>) -> Server {
+    serve(move |path, query| match path {
+        "/msrc" => {
+            let filter = param(query, "$filter").unwrap();
+            match filter.split_once("cveNumber eq '") {
+                None => page(&all, query),
+                Some((before, cve)) => {
+                    let cve = cve.trim_end_matches('\'');
+                    let hits: Vec<Value> = old
+                        .iter()
+                        .filter(|r| r["cveNumber"] == cve)
+                        // as at Microsoft: old rows have no build to filter by
+                        .filter(|r| before.is_empty() || r.get("releaseNumber").is_some())
+                        .cloned()
+                        .collect();
+                    page(&hits, query)
+                }
+            }
+        }
+        "/kev" => (
+            200,
+            json!({"vulnerabilities": [
+                {"cveID": "CVE-2026-1001", "knownRansomwareCampaignUse": "Unknown"},
+                {"cveID": "CVE-2024-5000", "knownRansomwareCampaignUse": "Known"}]})
+            .to_string(),
+        ),
+        "/eol/windows/" => eol(),
+        _ => (404, "{}".into()),
+    })
+}
+
+#[test]
+fn one_cve_is_looked_up_however_old_it_is() {
+    let mut old = row(
+        5000,
+        "2024-Jul",
+        "2024-07-09",
+        "10.0.26100.1150",
+        "Critical",
+    );
+    old["cveNumber"] = json!("CVE-2024-5000");
+    let ancient = |cve: &str, product: &str| {
+        json!({"id": "a", "releaseDate": "2020-01-14T08:00:00Z", "product": product, "cveNumber": cve,
+               "customerActionRequired": true, "kbArticles": [{"articleName": "4534273", "downloadName": "Security Update"}]})
+    };
+    let mut all = rows(10, 4);
+    for (i, r) in all.iter_mut().enumerate() {
+        r["cveNumber"] = json!(format!("CVE-2026-{}", 1000 + i));
+    }
+    let server = services_with_old(
+        all,
+        vec![
+            old,
+            ancient(
+                "CVE-2020-0601",
+                "Windows 11  Version 24H2 for x64-based systems",
+            ),
+            ancient("CVE-2020-0602", "Windows Server 2019"),
+        ],
+    );
+    let env = Env::new();
+    let ask = |cves: &[&str]| {
+        let mut args = vec!["cve", "--json"];
+        args.extend(cves);
+        let (code, out, err) = typed(&env, &server, &args);
+        let v: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}{err}"));
+        (code, v["cves"].clone())
+    };
+    let (code, v) = ask(&["cve-2026-1001", "CVE-2026-1001", "CVE-2026-1009"]);
+    assert_eq!((code, v.as_array().unwrap().len()), (1, 2));
+    assert_eq!(v[0]["answer"], "missing");
+    assert_eq!(v[0]["kb"], "5132061");
+    assert_eq!(v[0]["exploited"], true);
+    assert_eq!(v[1]["answer"], "fixed");
+
+    let (code, v) = ask(&["CVE-2024-5000"]);
+    assert_eq!((code, &v[0]["answer"]), (0, &json!("fixed")));
+    assert_eq!(
+        v[0]["ransomware"], true,
+        "CISA is asked again for a CVE outside the data"
+    );
+
+    let (code, v) = ask(&["CVE-2020-0601"]);
+    assert_eq!((code, &v[0]["answer"]), (2, &json!("cannot-tell")));
+    let why = v[0]["reason"].as_str().unwrap();
+    assert!(
+        why.contains("KB4534273") && why.contains("very likely fixed"),
+        "{why}"
+    );
+
+    let (code, v) = ask(&["CVE-2020-0602", "CVE-2014-0160"]);
+    assert_eq!((code, &v[0]["answer"]), (2, &json!("not-listed")));
+    assert!(
+        v[0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("Windows Server 2019")
+    );
+    assert!(
+        v[1]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("does not have it")
+    );
+
+    let (code, out, _) = typed(&env, &server, &["cve", "CVE-2024-5000", "--offline"]);
+    assert_eq!(code, 2);
+    assert!(
+        out.contains("CANNOT TELL") && out.contains("saved data"),
+        "{out}"
+    );
+    let (code, _, err) = typed(&env, &server, &["cve", "CVE-1' or 1 eq 1"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("a CVE looks like"), "{err}");
+}
+
+#[test]
+fn a_fleet_is_sorted_and_downloads_each_version_once() {
+    let (env, server) = (Env::new(), services(rows(10, 4)));
+    let dir = env.dir.path().join("pcs");
+    std::fs::create_dir(&dir).unwrap();
+    let put = |name: &str, text: String| std::fs::write(dir.join(name), text).unwrap();
+    put("RECEPTION.json", facts_json(9974));
+    let mut paused: Value = serde_json::from_str(&facts_json(9711)).unwrap();
+    paused["updates"] = json!({"paused_until": "2999-01-05T10:00:00Z"});
+    put(
+        "LAPTOP|7.json".replace('|', "_").as_str(),
+        paused.to_string(),
+    );
+    put("broken.json", "{".into());
+    let (code, out, err) = env.run(&server, &["fleet", dir.to_str().unwrap()]);
+    assert_eq!(code, 1, "{out}{err}");
+    let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s}: {out}"));
+    assert!(
+        at("LAPTOP_7") < at("broken") && at("broken") < at("RECEPTION"),
+        "{out}"
+    );
+    assert!(
+        out.contains("3 computers: 1 behind, 1 not read, 1 up to date."),
+        "{out}"
+    );
+    assert!(
+        out.contains("LAPTOP_7: updates are paused in Settings until 2999-01-05"),
+        "{out}"
+    );
+    let lists = server
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("/msrc"))
+        .count();
+    assert_eq!(lists, 1, "one download for two computers");
+
+    // a report saved in the same folder is not taken for a computer
+    let report = dir.join("all.json");
+    let args = [
+        "fleet",
+        dir.to_str().unwrap(),
+        "--json",
+        "--report",
+        report.to_str().unwrap(),
+    ];
+    for _ in 0..2 {
+        let (_, out, _) = env.run(&server, &args);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["computers"].as_array().unwrap().len(), 3);
+        assert_eq!(v["computers"][0]["install"], "KB5132061");
+    }
+    std::fs::remove_file(dir.join("LAPTOP_7.json")).unwrap();
+    assert_eq!(
+        env.run(&server, &["fleet", dir.to_str().unwrap()]).0,
+        2,
+        "one was not read"
+    );
+    let one = dir.join("RECEPTION.json");
+    assert_eq!(env.run(&server, &["fleet", one.to_str().unwrap()]).0, 0);
+    assert_eq!(env.run(&server, &["fleet", report.to_str().unwrap()]).0, 2);
+}
+
+#[test]
+fn hostile_text_reaches_neither_the_terminal_nor_the_markdown_table() {
+    let mut all = rows(10, 4);
+    all[0]["impact"] = json!("Bad\u{1b}]0;title\u{7}| x |");
+    let (env, server) = (Env::new(), services(all));
+    let mut f: Value = serde_json::from_str(&facts_json(9711)).unwrap();
+    f["edition"] = json!("Enterprise\u{1b}[2J|<b>");
+    let p = env.dir.path().join("f.json");
+    std::fs::write(&p, f.to_string()).unwrap();
+    let md = env.dir.path().join("r.md");
+    let (_, out, err) = env.run(
+        &server,
+        &[
+            "--facts",
+            p.to_str().unwrap(),
+            "--all",
+            "--report",
+            md.to_str().unwrap(),
+        ],
+    );
+    assert!(out.contains("Bad ]0;title"), "{out}");
+    assert!(
+        !out.contains('\u{1b}') && !err.contains('\u{1b}'),
+        "{out:?}"
+    );
+    let text = std::fs::read_to_string(&md).unwrap();
+    assert!(
+        text.contains(r"Enterprise [2J\|\<b>") || text.contains(r"Enterprise \[2J\|\<b>"),
+        "{text}"
+    );
+    assert!(!text.contains('\u{1b}'));
+}
+
+#[test]
+fn a_busy_service_is_asked_once_more() {
+    let env = Env::new();
+    let all = rows(10, 4);
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let server = serve(move |path, query| match path {
+        "/msrc" if first.swap(false, std::sync::atomic::Ordering::SeqCst) => (503, "busy".into()),
+        "/msrc" => page(&all, query),
+        "/eol/windows/" => eol(),
+        _ => kev(),
+    });
+    let (code, out, err) = env.run(&server, &["--facts", env.facts(9974).to_str().unwrap()]);
+    assert_eq!(code, 0, "{out}{err}");
+}
+
+/// The PowerShell collector must read exactly what the program reads.
+#[cfg(windows)]
+#[test]
+fn the_powershell_script_reads_the_same_facts() {
+    let (env, server) = (Env::new(), services(vec![]));
+    let (code, script, _) = env.run(&server, &["facts", "--script"]);
+    assert_eq!(code, 0);
+    assert!(script.is_ascii() && !script.contains('\r'));
+    let file = env.dir.path().join("facts.ps1");
+    std::fs::write(&file, script).unwrap();
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let read = |text: &[u8]| {
+        let mut v: Value = serde_json::from_slice(text).unwrap();
+        v.as_object_mut().unwrap().remove("collected_at");
+        v
+    };
+    let ours = env.run(&server, &["facts", "--json"]).1;
+    assert_eq!(read(&out.stdout), read(ours.as_bytes()));
+}
+
+#[test]
+fn the_menu_answers_for_one_cve_file_or_folder() {
+    let (env, server) = (Env::new(), services(rows(10, 4)));
+    let first = menu(&env, &server, "q\n").1;
+    let n = number(&first, "Check a folder of facts files");
+    env.facts(9711);
+    let folder = env.dir.path().display();
+    let (code, out) = menu(&env, &server, &format!("{n}\n\"{folder}\"\nq\n"));
+    assert_eq!(code, 0);
+    assert!(out.contains("1 computer: 1 behind."), "{out}");
+    if cfg!(windows) {
+        let n = number(&first, "safe from one CVE");
+        let out = menu(&env, &server, &format!("{n}\nnonsense\nq\n")).1;
+        assert!(out.contains("a CVE looks like"), "{out}");
+    }
 }
